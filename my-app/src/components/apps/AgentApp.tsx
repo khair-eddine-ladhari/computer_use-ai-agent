@@ -28,9 +28,16 @@ function formatTaskOutcome(outcome: TaskOutcome): string {
         "Task completed successfully."
       );
 
+    case "partially_completed":
+      return (
+        outcome.result ??
+        "Task partially completed. Some actions were rejected."
+      );
+
     case "failed":
       return `Task failed: ${
-        outcome.error ?? "Unable to complete the requested task."
+        outcome.error ??
+        "Unable to complete the requested task."
       }`;
 
     case "inconclusive":
@@ -40,7 +47,7 @@ function formatTaskOutcome(outcome: TaskOutcome): string {
       }`;
 
     case "cancelled":
-      return "Task cancelled.";
+      return outcome.result ?? "Task cancelled.";
   }
 }
 

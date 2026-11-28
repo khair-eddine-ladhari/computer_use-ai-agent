@@ -52,7 +52,8 @@ function ApprovalCard({ call }: { call: ServerToolCall }) {
 
       setApproved(true);
 
-      // Execute only after backend approval.
+      // Request execution authorization,
+      // execute and report the result.
       await runAndReport(call);
 
       removePending(call.id);
@@ -71,7 +72,7 @@ function ApprovalCard({ call }: { call: ServerToolCall }) {
   }
 
   // ==========================================
-  // REJECT ACTION AND CANCEL TASK
+  // REJECT INDIVIDUAL ACTION
   // ==========================================
 
   async function handleReject() {
@@ -92,21 +93,25 @@ function ApprovalCard({ call }: { call: ServerToolCall }) {
         return;
       }
 
-      // Remove all actions blocked by the backend.
+      // Remove only actions confirmed as blocked
+      // by the backend.
+      // Independent actions remain available.
       removePendingActions([
         call.id,
         ...(response.blockedActionIds ?? []),
       ]);
 
-      // Publish the final task outcome.
       const status = response.status;
 
+      // Publish an outcome only when the task
+      // has reached a terminal state.
       if (
         response.taskId &&
         (
           status === "cancelled" ||
           status === "failed" ||
           status === "completed" ||
+          status === "partially_completed" ||
           status === "inconclusive"
         )
       ) {

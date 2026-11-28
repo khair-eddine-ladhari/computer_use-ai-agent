@@ -2,7 +2,7 @@ import express, { Request, Response, NextFunction } from "express";
 import crypto from "crypto";
 import mongoose from "mongoose";
 import Conversation from "../models/Conversation";
-import Task from "../models/Task";
+import Task, { type TaskStatus } from "../models/Task";
 import AuditLog from "../models/AuditLog";
 import { requireFields } from "../middleware/validation";
 import { verifyAction } from "../services/verifyAction";
@@ -49,7 +49,7 @@ async function isBatchFinished(
 
   const pendingCount = await AuditLog.countDocuments({
     ...filter,
-    result: "pending",
+    result: { $in: ["pending", "executing"] },
   });
 
   const totalCount = await AuditLog.countDocuments(filter);
@@ -71,15 +71,18 @@ async function getBatchVerification(
     return { status: "pending" as const, logs };
   }
 
-  if (logs.some((log) => log.result === "pending")) {
+  if (logs.some((log) => log.result === "pending" || log.result === "executing")) {
     return { status: "pending" as const, logs };
+  }
+
+  if (logs.some((log) => log.result === "blocked")) {
+    return { status: "has_rejection" as const, logs };
   }
 
   if (
     logs.some(
       (log) =>
         log.result === "failed" ||
-        log.result === "blocked" ||
         log.verificationStatus === "failed"
     )
   ) {
@@ -94,6 +97,47 @@ async function getBatchVerification(
 
   return { status: "verified" as const, logs };
 }
+// Called under the existing per-task mutex. Never replan a rejected batch.
+async function settleRejectedBatch(taskId: string, batchNumber: number) {
+  const batch = await getBatchVerification(taskId, batchNumber);
+  const logs = batch.logs;
+  const filter = {
+  _id: taskId,
+  batchNumber,
+  status: {
+    $in: ["running", "waiting_approval"] as TaskStatus[],
+  },
+};
+
+  if (batch.status === "pending") {
+    const executing = logs.some(l => l.result === "executing");
+    const waiting = logs.some(l => l.result === "pending" && l.requiresApproval && !l.approved);
+    await Task.updateOne(filter, { $set: {
+      status: !executing && waiting ? "waiting_approval" : "running"
+    }});
+    return;
+  }
+  if (batch.status !== "has_rejection") return;
+
+  const verified = logs.filter(l => l.result === "success" && l.verificationStatus === "verified");
+  const blocked = logs.filter(l => l.result === "blocked");
+  const unresolved = logs.filter(l => l.result !== "blocked" &&
+    !(l.result === "success" && l.verificationStatus === "verified"));
+  const rejected = blocked.map(l => describeCall({tool: l.tool, args: l.args as Record<string, unknown>}));
+  const status = unresolved.length ? "inconclusive" : verified.length ? "partially_completed" : "cancelled";
+  const result = [
+    verified.length ? summarizeVerifiedActions(verified) : "",
+    `Rejected or blocked: ${rejected.join("; ")}.`,
+    unresolved.length ? "Other actions failed or could not be verified. No automatic correction was attempted after rejection." : "",
+    status === "cancelled" ? "Task cancelled." : ""
+  ].filter(Boolean).join(" ");
+  const task = await Task.findOneAndUpdate(filter, {
+    $set: {status, result, finishedAt: new Date()},
+    $unset: {error: 1}
+  }, {returnDocument: "after", runValidators: true});
+  if (task) await saveFinalMessage(task.sessionId, result);
+}
+
 async function claimTaskForReview(
   taskId: string,
   batchNumber: number
@@ -102,7 +146,7 @@ async function claimTaskForReview(
   const pendingCount = await AuditLog.countDocuments({
     taskId,
     batchNumber,
-    result: "pending",
+    result: { $in: ["pending", "executing"] },
   });
 
   if (pendingCount !== 0) return false;
@@ -160,6 +204,10 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
     return [];
   }
 
+  if (task.currentStep >= task.maxSteps || task.reviewCount > task.maxReviews) {
+    await Task.updateOne({_id: taskId, status: "reviewing"}, {$set: {status: "failed", error: "Execution or review limit reached.", finishedAt: new Date()}});
+    return [];
+  }
   // Atomically reserve one CrewAI call.
   // Use $expr to compare the two fields in MongoDB.
   const reserved = await Task.findOneAndUpdate(
@@ -172,7 +220,7 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
     },
     {
       $inc: { agentCallCount: 1 },
-      $set: { status: "running" },
+      
     },
     { returnDocument: "after" }
   );
@@ -215,7 +263,7 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
 
     if (correction.toolCalls.length === 0) {
       await Task.updateOne(
-        { _id: taskId, status: "running" },
+        { _id: taskId, status: "reviewing" },
         {
           $set: {
             status: "inconclusive",
@@ -227,6 +275,10 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
       return [];
     }
 
+    if (correction.toolCalls.length > reserved.maxSteps - reserved.currentStep) {
+      await Task.updateOne({_id: taskId, status: "reviewing"}, {$set: {status: "failed", error: "Correction exceeds remaining execution budget.", finishedAt: new Date()}});
+      return [];
+    }
     // Register the new actions.
     const actions: ClientAction[] = [];
     for (const call of correction.toolCalls) {
@@ -252,7 +304,7 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
     await Task.updateOne(
       {
         _id: taskId,
-        status: "running",
+        status: "reviewing",
         batchNumber: reserved.batchNumber,
       },
       {
@@ -269,7 +321,7 @@ async function processCorrection(taskId: string): Promise<ClientAction[]> {
     return actions;
   } catch (error) {
     await Task.updateOne(
-      { _id: taskId, status: "running" },
+      { _id: taskId, status: "reviewing" },
       {
         $set: {
           status: "failed",
@@ -410,6 +462,14 @@ router.post(
   await task.save();
 }
 
+      if (toolCalls.length > task.maxSteps) {
+        task.status = "failed";
+        task.error = "Initial plan exceeds execution budget.";
+        task.finishedAt = new Date();
+        await task.save();
+        res.status(422).json({error: task.error});
+        return;
+      }
       // 3. Only real tasks get a Task document.
       
 
@@ -533,10 +593,55 @@ router.get("/activity/:sessionId", async (req: Request, res: Response, next: Nex
   }
 });
 
+// Single-process task mutex. All action mutations share this lock.
+const taskLocks = new Map<string, Promise<void>>();
+function serializeAction<B = unknown>(handler: (req: Request<{id: string}, {}, B>, res: Response, next: NextFunction) => Promise<void>) {
+  return async (req: Request<{id: string}, {}, B>, res: Response, next: NextFunction) => {
+    let release: (() => void) | undefined;
+    let key: string | undefined;
+    let tail: Promise<void> | undefined;
+    try {
+      const action = mongoose.isValidObjectId(req.params.id)
+        ? await AuditLog.findById(req.params.id).select("taskId").lean() : null;
+      key = action?.taskId ?? req.params.id;
+      const previous = taskLocks.get(key) ?? Promise.resolve();
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      tail = previous.then(() => gate);
+      taskLocks.set(key, tail);
+      await previous;
+      await handler(req, res, next);
+    } catch (err) { next(err); }
+    finally {
+      release?.();
+      if (key && tail && taskLocks.get(key) === tail) taskLocks.delete(key);
+    }
+  };
+}
+
+router.post("/actions/:id/authorize", serializeAction(async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) { res.status(400).json({error: "Invalid action id"}); return; }
+    const action = await AuditLog.findById(id);
+    const task = action?.taskId ? await Task.findById(action.taskId) : null;
+    if (!action || !task || !["running", "waiting_approval"].includes(task.status) || task.batchNumber !== action.batchNumber || task.currentStep >= task.maxSteps) {
+      res.status(409).json({error: "Task is inactive, outdated or at its step limit"}); return;
+    }
+    const claimed = await AuditLog.findOneAndUpdate(
+      {_id: id, result: "pending", $or: [{requiresApproval: false}, {approved: true}]},
+      {$set: {result: "executing", executionStartedAt: new Date()}},
+      {returnDocument: "after", runValidators: true}
+    );
+    if (!claimed) { res.status(409).json({error: "Action cannot be claimed"}); return; }
+    await Task.updateOne({_id: task._id}, {$inc: {currentStep: 1}});
+    res.json({ok: true});
+  } catch (err) { next(err); }
+}));
+
 // A human said yes. The browser may now run the action.
 router.post(
   "/actions/:id/approve",
-  async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
+  serializeAction(async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
       if (!mongoose.isValidObjectId(id)) {
@@ -544,6 +649,11 @@ router.post(
         return;
       }
 
+      const candidate = await AuditLog.findById(id);
+      const activeTask = candidate?.taskId ? await Task.findById(candidate.taskId) : null;
+      if (!activeTask || !["running", "waiting_approval"].includes(activeTask.status) || activeTask.batchNumber !== candidate?.batchNumber) {
+        res.status(409).json({error: "Task is no longer active"}); return;
+      }
       const log = await AuditLog.findOneAndUpdate(
         { _id: id, result: "pending", requiresApproval: true, approved: false },
         { approved: true },
@@ -558,13 +668,13 @@ router.post(
     } catch (err) {
       next(err);
     }
-  }
+  })
 );
 
-// A human said no. Cancel the task and block its remaining actions.
+// A human said no to one action. Leave other actions available.
 router.post(
   "/actions/:id/reject",
-  async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
+  serializeAction(async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
       if (!mongoose.isValidObjectId(id)) {
@@ -572,6 +682,11 @@ router.post(
         return;
       }
 
+      const candidate = await AuditLog.findById(id);
+      const activeTask = candidate?.taskId ? await Task.findById(candidate.taskId) : null;
+      if (!activeTask || !["running", "waiting_approval"].includes(activeTask.status) || activeTask.batchNumber !== candidate?.batchNumber) {
+        res.status(409).json({error: "Task is no longer active"}); return;
+      }
       const log = await AuditLog.findOneAndUpdate(
         { _id: id, result: "pending", requiresApproval: true, approved: false },
         { $set: { result: "blocked", message: "rejected by user" } },
@@ -582,25 +697,8 @@ router.post(
         return;
       }
 
-      const cancellationMessage = "Task cancelled. An action was rejected by the user.";
-      const task = log.taskId ? await Task.findOneAndUpdate(
-        { _id: log.taskId, status: { $in: ["running", "waiting_approval", "reviewing"] } },
-        { $set: { status: "cancelled", result: cancellationMessage,
-          error: "Action rejected by user.", finishedAt: new Date() } },
-        { returnDocument: "after", runValidators: true }
-      ) : null;
-
       const blockedActionIds = [String(log._id)];
-      if (task) {
-        const remaining = await AuditLog.find({ taskId: String(task._id), result: "pending" }).select("_id").lean();
-        const ids = remaining.map((action) => action._id);
-        await AuditLog.updateMany(
-          { _id: { $in: ids }, result: "pending" },
-          { $set: { result: "blocked", message: "Task cancelled by user" } }
-        );
-        blockedActionIds.push(...ids.map(String));
-        await saveFinalMessage(task.sessionId, cancellationMessage);
-      }
+      await settleRejectedBatch(String(activeTask._id), activeTask.batchNumber);
 
       const latestTask = log.taskId ? await Task.findById(log.taskId).lean() : null;
       res.json({
@@ -615,13 +713,13 @@ router.post(
     } catch (err) {
       next(err);
     }
-  }
+  })
 );
 
 // The browser reports what actually happened when it ran the action.
 router.post(
   "/actions/:id/result",
-  async (
+  serializeAction(async (
     req: Request<
   { id: string },
   {},
@@ -668,54 +766,17 @@ router.post(
       typeof (w as Record<string, unknown>).focused === "boolean"
   );
 
-      // Refuses if the action is already finished, or if it needs approval and has none.
-      const log = await AuditLog.findOneAndUpdate(
-        {
-          _id: id,
-          result: "pending",
-          $or: [{ requiresApproval: false }, { approved: true }],
-        },
-        {
-  result,
-  message:
-    typeof message === "string"
-      ? message.slice(0, 300)
-      : undefined,
-  ...(validDesktop ? { desktopAfter: desktop } : {}),
-},
-        { returnDocument: "after" }
-      );
-      if (!log) {
-  res.status(409).json({
-    error: "Action is finished or still needs approval"
-  });
-  return;
-}
-
-const verification = validDesktop
-  ? verifyAction(
-      {
-        id: String(log._id),
-        tool: log.tool,
-        args: log.args as Record<string, unknown>,
-      },
-      desktop as Parameters<typeof verifyAction>[1],
-      result
-    )
-  : {
-      status: "unknown" as const,
-      message: "No valid desktop snapshot available.",
-    };
-
-    await AuditLog.updateOne(
-  { _id: log._id },
-  {
-    $set: {
-      verificationStatus: verification.status,
-      verificationMessage: verification.message,
-    },
-  }
-);
+      const log = await AuditLog.findOne({_id: id, result: "executing"});
+      if (!log) { res.status(409).json({error: "Action was not authorized or is already finished"}); return; }
+      const verification = validDesktop
+        ? verifyAction({id: String(log._id), tool: log.tool, args: log.args}, desktop as Parameters<typeof verifyAction>[1], result)
+        : {status: result === "failed" ? "failed" as const : "unknown" as const, message: "No valid desktop snapshot available."};
+      const finalized = await AuditLog.updateOne({_id: id, result: "executing"}, {$set: {
+        result, message: typeof message === "string" ? message.slice(0, 300) : undefined,
+        ...(validDesktop ? {desktopAfter: desktop} : {}),
+        verificationStatus: verification.status, verificationMessage: verification.message.slice(0, 500), executionFinishedAt: new Date()
+      }});
+      if (!finalized.matchedCount) { res.status(409).json({error: "Action already finalized"}); return; }
 
 let nextActions: ClientAction[] = [];
 
@@ -726,7 +787,6 @@ if (log.taskId) {
   if (task && task.batchNumber === log.batchNumber &&
       (task.status === "running" || task.status === "waiting_approval")) {
 
-    task.currentStep += 1;
     task.lastActionId = String(log._id);
     task.lastActionResult = result;
    const executionMessage =
@@ -753,7 +813,7 @@ task.lastActionMessage = [
     const updated = await Task.updateOne(
       { _id: task._id, batchNumber: log.batchNumber,
         status: { $in: ["running", "waiting_approval"] } },
-      { $inc: { currentStep: 1 }, $set: {
+      { $set: {
         lastActionId: task.lastActionId,
         lastActionResult: task.lastActionResult,
         lastActionMessage: task.lastActionMessage,
@@ -767,17 +827,25 @@ const finished = updated.matchedCount > 0 && await isBatchFinished(
   task.batchNumber
 );
 
+if (!finished && updated.matchedCount > 0) {
+  const blocked = await AuditLog.exists({taskId: String(task._id), batchNumber: task.batchNumber, result: "blocked"});
+  if (blocked) await settleRejectedBatch(String(task._id), task.batchNumber);
+}
+
 if (finished) {
   const batch = await getBatchVerification(
   String(task._id),
   task.batchNumber
 );
 
-  if (batch.status === "verified") {
+  if (batch.status === "has_rejection") {
+    await settleRejectedBatch(String(task._id), task.batchNumber);
+  } else if (batch.status === "verified") {
     // All actions were successfully verified.
     const completed = await Task.findOneAndUpdate(
       {
         _id: task._id,
+        batchNumber: log.batchNumber,
         status: "running",
       },
       {
@@ -821,6 +889,7 @@ if (finished) {
     const inconclusive = await Task.findOneAndUpdate(
       {
         _id: task._id,
+        batchNumber: log.batchNumber,
         status: "running",
       },
       {
@@ -860,6 +929,6 @@ res.json({
       next(err);
     }
   }
-);
+));
 
 export default router;

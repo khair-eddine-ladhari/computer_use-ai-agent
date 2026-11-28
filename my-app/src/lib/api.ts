@@ -59,11 +59,23 @@ export interface RejectionResponse
   blockedActionIds: string[];
 }
 
+export interface AuthorizationResponse {
+  ok: boolean;
+  error?: string;
+}
+
 export interface ActivityEntry {
   id: string;
   tool: string;
   args: Record<string, unknown>;
-  result: "pending" | "success" | "failed" | "blocked";
+
+  result:
+    | "pending"
+    | "executing"
+    | "success"
+    | "failed"
+    | "blocked";
+
   message?: string;
   timestamp: number;
   goal: string | null;
@@ -159,7 +171,55 @@ export async function loadActivity(): Promise<ActivityEntry[]> {
 }
 
 // ==========================================
-// APPROVE ACTION
+// AUTHORIZE ACTION EXECUTION
+// ==========================================
+
+export async function authorizeAction(
+  id: string
+): Promise<AuthorizationResponse> {
+  const controller = new AbortController();
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    15_000
+  );
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/agent/actions/${id}/authorize`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+        signal: controller.signal,
+      }
+    );
+
+    const data = (await res.json()) as {
+      ok?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok || data.ok !== true) {
+      return {
+        ok: false,
+        error:
+          data.error ??
+          `Execution authorization denied: ${res.status}`,
+      };
+    }
+
+    return { ok: true };
+
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// ==========================================
+// HUMAN APPROVAL
 // ==========================================
 
 export async function approveAction(
@@ -185,7 +245,7 @@ export async function approveAction(
 }
 
 // ==========================================
-// REJECT ACTION AND RECEIVE CANCELLATION
+// REJECT ACTION AND CANCEL TASK
 // ==========================================
 
 export async function rejectAction(
@@ -222,7 +282,8 @@ export async function rejectAction(
 
     if (!response.ok) {
       throw new ApiError(
-        response.error ?? "Action rejection was not confirmed."
+        response.error ??
+        "Action rejection was not confirmed."
       );
     }
 

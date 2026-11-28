@@ -1,55 +1,164 @@
+
 import mongoose, { Schema, Document } from "mongoose";
 
-export type AuditResult = "pending" | "success" | "failed" | "blocked";
+// ==========================================
+// ACTION LIFECYCLE
+// ==========================================
+
+export type AuditResult =
+  | "pending"
+  | "executing"
+  | "success"
+  | "failed"
+  | "blocked";
 
 export interface IAuditLog extends Document {
   sessionId: string;
   taskId?: string;
   batchNumber: number;
+
   tool: string;
   args: Record<string, unknown>;
+
   result: AuditResult;
+
+  // Human approval
   requiresApproval: boolean;
   approved: boolean;
+
+  // Execution tracking
+  executionStartedAt?: Date;
+  executionFinishedAt?: Date;
+
   message?: string;
   timestamp: number;
+
+  // Execution evidence
   desktopAfter?: Record<string, unknown>;
+
+  // Verification
   verificationStatus?: "verified" | "failed" | "unknown";
-  
-verificationMessage?: string;
+  verificationMessage?: string;
 }
 
+// ==========================================
+// AUDIT LOG SCHEMA
+// ==========================================
+
 const AuditLogSchema = new Schema<IAuditLog>({
-  sessionId: { type: String, required: true, index: true },
-  taskId: { type: String, index: true },
+  sessionId: {
+    type: String,
+    required: true,
+    index: true,
+  },
+
+  taskId: {
+    type: String,
+    index: true,
+  },
+
   batchNumber: {
     type: Number,
     default: 0,
     min: 0,
   },
-  tool: { type: String, required: true },
-  args: { type: Schema.Types.Mixed, default: {} },
+
+  tool: {
+    type: String,
+    required: true,
+  },
+
+  args: {
+    type: Schema.Types.Mixed,
+    default: {},
+  },
+
+  // ==========================================
+  // ACTION STATUS
+  // ==========================================
+
   result: {
     type: String,
-    enum: ["pending", "success", "failed", "blocked"],
+    enum: [
+      "pending",
+      "executing",
+      "success",
+      "failed",
+      "blocked",
+    ],
     default: "pending",
     index: true,
   },
-  requiresApproval: { type: Boolean, default: false },
-  approved: { type: Boolean, default: false },
-  message: { type: String },
-  timestamp: { type: Number, required: true },
-  desktopAfter: { type: Schema.Types.Mixed },
-  verificationStatus: {
-  type: String,
-  enum: ["verified", "failed", "unknown"],
-  default: undefined,
-},
 
-verificationMessage: {
-  type: String,
-  maxlength: 500,
-},
+  // ==========================================
+  // HUMAN APPROVAL
+  // ==========================================
+
+  requiresApproval: {
+    type: Boolean,
+    default: false,
+  },
+
+  approved: {
+    type: Boolean,
+    default: false,
+  },
+
+  // ==========================================
+  // EXECUTION TRACKING
+  // ==========================================
+
+  executionStartedAt: {
+    type: Date,
+    default: undefined,
+  },
+
+  executionFinishedAt: {
+    type: Date,
+    default: undefined,
+  },
+
+  message: {
+    type: String,
+  },
+
+  timestamp: {
+    type: Number,
+    required: true,
+  },
+
+  // ==========================================
+  // EXECUTION EVIDENCE
+  // ==========================================
+
+  desktopAfter: {
+    type: Schema.Types.Mixed,
+  },
+
+  // ==========================================
+  // VERIFICATION
+  // ==========================================
+
+  verificationStatus: {
+    type: String,
+    enum: ["verified", "failed", "unknown"],
+    default: undefined,
+  },
+
+  verificationMessage: {
+    type: String,
+    maxlength: 500,
+  },
 });
 
-export default mongoose.model<IAuditLog>("AuditLog", AuditLogSchema);
+// Optimize batch verification and pending action queries.
+AuditLogSchema.index({
+  taskId: 1,
+  batchNumber: 1,
+  result: 1,
+});
+
+export default mongoose.model<IAuditLog>(
+  "AuditLog",
+  AuditLogSchema
+);

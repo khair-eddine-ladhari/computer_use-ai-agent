@@ -8,8 +8,10 @@ import type { ServerToolCall } from "@/agent/actions";
 
 export interface TaskOutcome {
   taskId: string;
+
   status:
     | "completed"
+    | "partially_completed"
     | "failed"
     | "inconclusive"
     | "cancelled";
