@@ -1,7 +1,14 @@
+
 import { create } from "zustand";
-import type { AppId, WindowState, TerminalLine } from "@/agent/types";
+import type {
+  AppId,
+  WindowState,
+  TerminalLine,
+} from "@/agent/types";
+
 import { FILE_TREE } from "@/lib/fileSystem";
-import { runCommand, CLEAR_SIGNAL } from "@/lib/terminal";
+import { runCommand } from "@/lib/terminal";
+import type { TerminalCommandResult } from "@/lib/terminal";
 
 const APP_TITLES: Record<AppId, string> = {
   files: "Files",
@@ -10,12 +17,29 @@ const APP_TITLES: Record<AppId, string> = {
   agent: "Agent",
 };
 
-const DEFAULT_SIZE: Record<AppId, { width: number; height: number }> = {
+const DEFAULT_SIZE: Record<
+  AppId,
+  { width: number; height: number }
+> = {
   files: { width: 640, height: 420 },
   browser: { width: 800, height: 520 },
   terminal: { width: 600, height: 360 },
   agent: { width: 420, height: 600 },
 };
+
+// ==========================================
+// TERMINAL EXECUTION EVIDENCE
+// ==========================================
+
+export interface TerminalExecution
+  extends TerminalCommandResult {
+  actionId: string | null;
+  timestamp: number;
+}
+
+// ==========================================
+// DESKTOP STATE
+// ==========================================
 
 interface DesktopState {
   windows: WindowState[];
@@ -23,7 +47,9 @@ interface DesktopState {
 
   filesPath: string[];
   selectedFile: string | null;
+
   terminalHistory: TerminalLine[];
+  lastTerminalExecution: TerminalExecution | null;
 
   openApp: (appId: AppId) => void;
   closeApp: (appId: AppId) => void;
@@ -34,105 +60,191 @@ interface DesktopState {
 
   setFilesPath: (path: string[]) => void;
   selectFile: (name: string | null) => void;
-  runTerminalCommand: (command: string) => void;
+
+  runTerminalCommand: (
+    command: string,
+    actionId?: string
+  ) => TerminalExecution;
 }
 
-export const useDesktopStore = create<DesktopState>((set, get) => ({
-  windows: [],
-  nextZIndex: 1,
+// ==========================================
+// ZUSTAND DESKTOP STORE
+// ==========================================
 
-  filesPath: [FILE_TREE.name],
-  selectedFile: null,
-  terminalHistory: [
-    { type: "output", text: "Welcome. Type 'help' to see available commands." },
-  ],
+export const useDesktopStore = create<DesktopState>(
+  (set, get) => ({
+    windows: [],
+    nextZIndex: 1,
 
-  openApp: (appId) => {
-    const existing = get().windows.find((w) => w.appId === appId);
-    if (existing) {
-      get().focusWindow(existing.id);
-      return;
-    }
+    filesPath: [FILE_TREE.name],
+    selectedFile: null,
 
-    const { width, height } = DEFAULT_SIZE[appId];
-    const offset = get().windows.length * 24;
+    terminalHistory: [
+      {
+        type: "output",
+        text: "Welcome. Type 'help' to see available commands.",
+      },
+    ],
 
-    set((state) => ({
-      windows: [
-        ...state.windows,
-        {
-          id: crypto.randomUUID(),
-          appId,
-          title: APP_TITLES[appId],
-          x: 160 + offset,
-          y: 80 + offset,
-          width,
-          height,
-          isMinimized: false,
-          zIndex: state.nextZIndex,
-        },
-      ],
-      nextZIndex: state.nextZIndex + 1,
-    }));
-  },
+    lastTerminalExecution: null,
 
-  closeApp: (appId) => {
-    set((state) => ({
-      windows: state.windows.filter((w) => w.appId !== appId),
-    }));
-  },
+    // ==========================================
+    // OPEN APPLICATION
+    // ==========================================
 
-  closeWindow: (id) => {
-    set((state) => ({
-      windows: state.windows.filter((w) => w.id !== id),
-    }));
-  },
+    openApp: (appId) => {
+      const existing = get().windows.find(
+        (w) => w.appId === appId
+      );
 
-  focusWindow: (id) => {
-    set((state) => ({
-      windows: state.windows.map((w) =>
-        w.id === id ? { ...w, zIndex: state.nextZIndex, isMinimized: false } : w
-      ),
-      nextZIndex: state.nextZIndex + 1,
-    }));
-  },
+      if (existing) {
+        get().focusWindow(existing.id);
+        return;
+      }
 
-  minimizeWindow: (id) => {
-    set((state) => ({
-      windows: state.windows.map((w) =>
-        w.id === id ? { ...w, isMinimized: true } : w
-      ),
-    }));
-  },
+      const { width, height } = DEFAULT_SIZE[appId];
+      const offset = get().windows.length * 24;
 
-  moveWindow: (id, x, y) => {
-    set((state) => ({
-      windows: state.windows.map((w) => (w.id === id ? { ...w, x, y } : w)),
-    }));
-  },
+      set((state) => ({
+        windows: [
+          ...state.windows,
+          {
+            id: crypto.randomUUID(),
+            appId,
+            title: APP_TITLES[appId],
+            x: 160 + offset,
+            y: 80 + offset,
+            width,
+            height,
+            isMinimized: false,
+            zIndex: state.nextZIndex,
+          },
+        ],
+        nextZIndex: state.nextZIndex + 1,
+      }));
+    },
 
-  setFilesPath: (path) => {
-    set({ filesPath: path, selectedFile: null });
-  },
+    // ==========================================
+    // CLOSE APPLICATION
+    // ==========================================
 
-  selectFile: (name) => {
-    set({ selectedFile: name });
-  },
+    closeApp: (appId) => {
+      set((state) => ({
+        windows: state.windows.filter(
+          (w) => w.appId !== appId
+        ),
+      }));
+    },
 
-  runTerminalCommand: (command) => {
-    const output = runCommand(command);
+    closeWindow: (id) => {
+      set((state) => ({
+        windows: state.windows.filter(
+          (w) => w.id !== id
+        ),
+      }));
+    },
 
-    if (output === CLEAR_SIGNAL) {
-      set({ terminalHistory: [] });
-      return;
-    }
+    // ==========================================
+    // WINDOW MANAGEMENT
+    // ==========================================
 
-    set((state) => ({
-      terminalHistory: [
-        ...state.terminalHistory,
-        { type: "input", text: command },
-        ...(output ? [{ type: "output" as const, text: output }] : []),
-      ],
-    }));
-  },
-}));
+    focusWindow: (id) => {
+      set((state) => ({
+        windows: state.windows.map((w) =>
+          w.id === id
+            ? {
+                ...w,
+                zIndex: state.nextZIndex,
+                isMinimized: false,
+              }
+            : w
+        ),
+        nextZIndex: state.nextZIndex + 1,
+      }));
+    },
+
+    minimizeWindow: (id) => {
+      set((state) => ({
+        windows: state.windows.map((w) =>
+          w.id === id
+            ? { ...w, isMinimized: true }
+            : w
+        ),
+      }));
+    },
+
+    moveWindow: (id, x, y) => {
+      set((state) => ({
+        windows: state.windows.map((w) =>
+          w.id === id
+            ? { ...w, x, y }
+            : w
+        ),
+      }));
+    },
+
+    // ==========================================
+    // FILE SYSTEM
+    // ==========================================
+
+    setFilesPath: (path) => {
+      set({
+        filesPath: path,
+        selectedFile: null,
+      });
+    },
+
+    selectFile: (name) => {
+      set({
+        selectedFile: name,
+      });
+    },
+
+    // ==========================================
+    // TERMINAL EXECUTION
+    // ==========================================
+
+    runTerminalCommand: (command, actionId) => {
+      const result = runCommand(command);
+
+      const execution: TerminalExecution = {
+        ...result,
+        actionId: actionId ?? null,
+        timestamp: Date.now(),
+      };
+
+      // Clear the terminal while preserving execution evidence.
+      if (result.clear) {
+        set({
+          terminalHistory: [],
+          lastTerminalExecution: execution,
+        });
+
+        return execution;
+      }
+
+      // Update terminal history and execution evidence.
+      set((state) => ({
+        terminalHistory: [
+          ...state.terminalHistory,
+          {
+            type: "input",
+            text: command,
+          },
+          ...(result.output
+            ? [
+                {
+                  type: "output" as const,
+                  text: result.output,
+                },
+              ]
+            : []),
+        ],
+
+        lastTerminalExecution: execution,
+      }));
+
+      return execution;
+    },
+  })
+);

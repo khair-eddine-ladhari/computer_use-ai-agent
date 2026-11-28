@@ -10,6 +10,36 @@ import { requestCorrection } from "../services/requestCorrection";
 const router = express.Router();
 
 
+// Describe only actions that were actually verified in this batch.
+function summarizeVerifiedActions(logs: Array<{
+  tool: string;
+  args: unknown;
+  message?: string | null;
+}>): string {
+  const lines = logs.map((log) => {
+    const args = (log.args ?? {}) as Record<string, unknown>;
+    const app = String(args.appId ?? "application");
+    switch (log.tool) {
+      case "open_app":
+        return `The ${app} is now open.`;
+      case "close_app":
+        return log.message === `${app} is already closed`
+          ? `The ${app} is already closed.`
+          : `The ${app} has been closed.`;
+      default:
+        return log.message ? `${log.message.replace(/[.!?]+$/, "")}.` : "Desktop action verified.";
+    }
+  });
+  return [...new Set(lines)].join(" ") || "All desktop actions verified successfully.";
+}
+
+async function saveFinalMessage(sessionId: string, text: string) {
+  await Conversation.updateOne(
+    { sessionId },
+    { $push: { messages: { role: "agent", text, timestamp: Date.now() } } }
+  );
+}
+
 async function isBatchFinished(
   taskId: string,
   batchNumber: number
@@ -89,13 +119,12 @@ async function claimTaskForReview(
       _id: taskId,
       status: "running",
       batchNumber,
-      agentCallCount: { $lt: 3 },
     },
     {
       $set: { status: "reviewing" },
       $inc: { reviewCount: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   return task !== null;
@@ -103,13 +132,13 @@ async function claimTaskForReview(
 
 
 
-async function processCorrection(taskId: string): Promise<void> {
+async function processCorrection(taskId: string): Promise<ClientAction[]> {
   const task = await Task.findOne({
     _id: taskId,
     status: "reviewing",
   });
 
-  if (!task) return;
+  if (!task) return [];
 
   // Never automatically retry an action rejected by the user.
   const logs = await AuditLog.find({
@@ -128,7 +157,7 @@ async function processCorrection(taskId: string): Promise<void> {
         },
       }
     );
-    return;
+    return [];
   }
 
   // Atomically reserve one CrewAI call.
@@ -145,7 +174,7 @@ async function processCorrection(taskId: string): Promise<void> {
       $inc: { agentCallCount: 1 },
       $set: { status: "running" },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!reserved) {
@@ -165,7 +194,7 @@ async function processCorrection(taskId: string): Promise<void> {
         },
       }
     );
-    return;
+    return [];
   }
 
   try {
@@ -191,15 +220,17 @@ async function processCorrection(taskId: string): Promise<void> {
           $set: {
             status: "inconclusive",
             result: correction.reply.text,
+            finishedAt: new Date(),
           },
         }
       );
-      return;
+      return [];
     }
 
     // Register the new actions.
+    const actions: ClientAction[] = [];
     for (const call of correction.toolCalls) {
-      await AuditLog.create({
+      const log = await AuditLog.create({
         sessionId: reserved.sessionId,
         taskId: String(reserved._id),
         batchNumber: nextBatch,
@@ -209,6 +240,12 @@ async function processCorrection(taskId: string): Promise<void> {
         requiresApproval: APPROVAL_TOOLS.has(call.tool),
         approved: false,
         timestamp: Date.now(),
+      });
+      actions.push({
+        id: String(log._id),
+        tool: call.tool,
+        args: call.args,
+        requiresApproval: APPROVAL_TOOLS.has(call.tool),
       });
     }
 
@@ -229,6 +266,7 @@ async function processCorrection(taskId: string): Promise<void> {
         },
       }
     );
+    return actions;
   } catch (error) {
     await Task.updateOne(
       { _id: taskId, status: "running" },
@@ -243,6 +281,7 @@ async function processCorrection(taskId: string): Promise<void> {
         },
       }
     );
+    return [];
   }
 }
 
@@ -348,6 +387,10 @@ router.post(
       if (!agentRes.ok) {
         const detail = await readErrorDetail(agentRes);
         console.error(`agent-server responded with ${agentRes.status}: ${detail}`);
+        task.status = "failed";
+        task.error = detail;
+        task.finishedAt = new Date();
+        await task.save();
 
         if (agentRes.status === 503) {
           res.set("Retry-After", "5");
@@ -423,6 +466,7 @@ router.post(
       res.json({
         reply: { id: crypto.randomUUID(), ...agentMessage },
         toolCalls: actions,
+        taskId: String(task._id),
       });
     } catch (err) {
       if (task) {
@@ -501,9 +545,9 @@ router.post(
       }
 
       const log = await AuditLog.findOneAndUpdate(
-        { _id: id, result: "pending", requiresApproval: true },
+        { _id: id, result: "pending", requiresApproval: true, approved: false },
         { approved: true },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (!log) {
         res.status(409).json({ error: "Action is not waiting for approval" });
@@ -517,7 +561,7 @@ router.post(
   }
 );
 
-// A human said no. Nothing runs, and the log records it as blocked.
+// A human said no. Cancel the task and block its remaining actions.
 router.post(
   "/actions/:id/reject",
   async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
@@ -529,16 +573,45 @@ router.post(
       }
 
       const log = await AuditLog.findOneAndUpdate(
-        { _id: id, result: "pending", requiresApproval: true },
-        { result: "blocked", message: "rejected by user" },
-        { new: true }
+        { _id: id, result: "pending", requiresApproval: true, approved: false },
+        { $set: { result: "blocked", message: "rejected by user" } },
+        { returnDocument: "after" }
       );
       if (!log) {
         res.status(409).json({ error: "Action is not waiting for approval" });
         return;
       }
 
-      res.json({ ok: true });
+      const cancellationMessage = "Task cancelled. An action was rejected by the user.";
+      const task = log.taskId ? await Task.findOneAndUpdate(
+        { _id: log.taskId, status: { $in: ["running", "waiting_approval", "reviewing"] } },
+        { $set: { status: "cancelled", result: cancellationMessage,
+          error: "Action rejected by user.", finishedAt: new Date() } },
+        { returnDocument: "after", runValidators: true }
+      ) : null;
+
+      const blockedActionIds = [String(log._id)];
+      if (task) {
+        const remaining = await AuditLog.find({ taskId: String(task._id), result: "pending" }).select("_id").lean();
+        const ids = remaining.map((action) => action._id);
+        await AuditLog.updateMany(
+          { _id: { $in: ids }, result: "pending" },
+          { $set: { result: "blocked", message: "Task cancelled by user" } }
+        );
+        blockedActionIds.push(...ids.map(String));
+        await saveFinalMessage(task.sessionId, cancellationMessage);
+      }
+
+      const latestTask = log.taskId ? await Task.findById(log.taskId).lean() : null;
+      res.json({
+        ok: true,
+        taskId: log.taskId ?? null,
+        status: latestTask?.status ?? null,
+        toolCalls: [],
+        blockedActionIds,
+        result: latestTask?.result ?? null,
+        error: latestTask?.error ?? null,
+      });
     } catch (err) {
       next(err);
     }
@@ -610,7 +683,7 @@ router.post(
       : undefined,
   ...(validDesktop ? { desktopAfter: desktop } : {}),
 },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (!log) {
   res.status(409).json({
@@ -622,6 +695,7 @@ router.post(
 const verification = validDesktop
   ? verifyAction(
       {
+        id: String(log._id),
         tool: log.tool,
         args: log.args as Record<string, unknown>,
       },
@@ -643,13 +717,14 @@ const verification = validDesktop
   }
 );
 
+let nextActions: ClientAction[] = [];
+
 // Update the task associated with this action.
 if (log.taskId) {
   const task = await Task.findById(log.taskId);
 
-  if (task && task.status !== "completed" &&
-      task.status !== "failed" &&
-      task.status !== "cancelled") {
+  if (task && task.batchNumber === log.batchNumber &&
+      (task.status === "running" || task.status === "waiting_approval")) {
 
     task.currentStep += 1;
     task.lastActionId = String(log._id);
@@ -675,9 +750,19 @@ task.lastActionMessage = [
 
     task.status = "running";
 
-    await task.save();
+    const updated = await Task.updateOne(
+      { _id: task._id, batchNumber: log.batchNumber,
+        status: { $in: ["running", "waiting_approval"] } },
+      { $inc: { currentStep: 1 }, $set: {
+        lastActionId: task.lastActionId,
+        lastActionResult: task.lastActionResult,
+        lastActionMessage: task.lastActionMessage,
+        ...(validDesktop ? { latestDesktop: task.latestDesktop } : {}),
+        status: "running",
+      } }
+    );
 
-const finished = await isBatchFinished(
+const finished = updated.matchedCount > 0 && await isBatchFinished(
   String(task._id),
   task.batchNumber
 );
@@ -698,7 +783,7 @@ if (finished) {
       {
         $set: {
           status: "completed",
-          result: "All desktop actions verified successfully.",
+          result: summarizeVerifiedActions(batch.logs),
           finishedAt: new Date(),
         },
       },
@@ -706,6 +791,7 @@ if (finished) {
     );
 
     if (completed) {
+      await saveFinalMessage(completed.sessionId, completed.result ?? "Task completed successfully.");
       console.log(
         `[Agent] Task ${task._id} completed successfully.`
       );
@@ -722,11 +808,17 @@ if (finished) {
     `[Agent] Requesting CrewAI correction for task ${task._id}`
   );
 
-  await processCorrection(String(task._id));
+  nextActions = await processCorrection(String(task._id));
+  const finalTask = await Task.findById(task._id).lean();
+  if (finalTask?.status === "failed") {
+    await saveFinalMessage(finalTask.sessionId, `Task failed: ${finalTask.error ?? "Unable to complete the requested task."}`);
+  } else if (finalTask?.status === "inconclusive") {
+    await saveFinalMessage(finalTask.sessionId, `Unable to verify the task: ${finalTask.error ?? "The requested result could not be confirmed."}`);
+  }
 }
   } else if (batch.status === "inconclusive") {
     // Do not claim success without sufficient evidence.
-    await Task.findOneAndUpdate(
+    const inconclusive = await Task.findOneAndUpdate(
       {
         _id: task._id,
         status: "running",
@@ -735,10 +827,14 @@ if (finished) {
         $set: {
           status: "inconclusive",
           result: "Some desktop actions could not be verified.",
+          finishedAt: new Date(),
         },
       }
     );
 
+    if (inconclusive) {
+      await saveFinalMessage(task.sessionId, "Unable to verify the task: The requested result could not be confirmed.");
+    }
     console.log(
       `[Agent] Task ${task._id} is inconclusive.`
     );
@@ -748,7 +844,18 @@ if (finished) {
   }
 }
 
-res.json({ ok: true });
+const latestTask = log.taskId ? await Task.findById(log.taskId).lean() : null;
+res.json({
+  ok: true,
+  taskId: log.taskId ?? null,
+  status: latestTask?.status ?? null,
+  batchNumber: latestTask?.batchNumber ?? null,
+  agentCallCount: latestTask?.agentCallCount ?? null,
+  maxAgentCalls: latestTask?.maxAgentCalls ?? null,
+  toolCalls: nextActions,
+  result: latestTask?.result ?? null,
+  error: latestTask?.error ?? null,
+});
     } catch (err) {
       next(err);
     }
