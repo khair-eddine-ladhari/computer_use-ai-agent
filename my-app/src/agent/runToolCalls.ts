@@ -7,13 +7,71 @@ import {
 } from "@/lib/api";
 
 import { useAgentStore } from "@/store/agentStore";
+import type { TaskOutcome } from "@/store/agentStore";
 import type { ServerToolCall } from "@/agent/actions";
 import { getDesktopSnapshot } from "@/lib/snapshot";
 
-// Local duplicate protection.
+// Local execution protection.
 const executedActions = new Set<string>();
 const pendingApprovals = new Set<string>();
 const processingActions = new Set<string>();
+const blockedActions = new Set<string>();
+
+// ==========================================
+// REGISTER BLOCKED ACTIONS
+// ==========================================
+
+function registerBlockedActions(ids: string[] = []) {
+  if (ids.length === 0) return;
+
+  for (const id of ids) {
+    blockedActions.add(id);
+    pendingApprovals.delete(id);
+  }
+
+  useAgentStore.getState().removePendingActions(ids);
+
+  console.log("[Agent] Blocked actions:", ids);
+}
+
+// ==========================================
+// HANDLE FINAL TASK OUTCOME
+// ==========================================
+
+function publishTaskOutcome(response: {
+  taskId?: string | null;
+  status?: string | null;
+  result?: string | null;
+  error?: string | null;
+}): boolean {
+  const status = response.status;
+
+  if (
+    response.taskId &&
+    (
+      status === "completed" ||
+      status === "partially_completed" ||
+      status === "failed" ||
+      status === "inconclusive" ||
+      status === "cancelled"
+    )
+  ) {
+    const outcome: TaskOutcome = {
+      taskId: response.taskId,
+      status,
+      result: response.result ?? null,
+      error: response.error ?? null,
+    };
+
+    useAgentStore.getState().setTaskOutcome(outcome);
+
+    console.log("[Agent] Final task outcome:", outcome);
+
+    return true;
+  }
+
+  return false;
+}
 
 // ==========================================
 // AUTHORIZE, EXECUTE AND REPORT
@@ -25,7 +83,8 @@ export async function runAndReport(
 
   if (
     executedActions.has(call.id) ||
-    processingActions.has(call.id)
+    processingActions.has(call.id) ||
+    blockedActions.has(call.id)
   ) {
     return;
   }
@@ -39,6 +98,10 @@ export async function runAndReport(
 
     const authorization = await authorizeAction(call.id);
 
+    registerBlockedActions(
+      authorization.blockedActionIds
+    );
+
     if (!authorization.ok) {
       console.warn(
         "[Agent] Execution denied:",
@@ -46,13 +109,19 @@ export async function runAndReport(
         authorization.error
       );
 
+      const finished = publishTaskOutcome(authorization);
+
+      // A confirmed blocked action must not execute.
+      if (blockedActions.has(call.id) || finished) {
+        return;
+      }
+
       throw new ApiError(
         authorization.error ??
         "Action execution was not authorized."
       );
     }
 
-    // Prevent local duplicate execution.
     executedActions.add(call.id);
 
     // ==========================================
@@ -76,7 +145,7 @@ export async function runAndReport(
     }
 
     // ==========================================
-    // CAPTURE AND REPORT EXECUTION EVIDENCE
+    // REPORT EXECUTION EVIDENCE
     // ==========================================
 
     const desktop = getDesktopSnapshot();
@@ -95,6 +164,12 @@ export async function runAndReport(
       );
     }
 
+    // Remove actions blocked by the backend,
+    // including actions exceeding the step limit.
+    registerBlockedActions(
+      response.blockedActionIds
+    );
+
     console.log(
       "[Agent] Task status:",
       response.status
@@ -104,32 +179,7 @@ export async function runAndReport(
     // HANDLE FINAL TASK OUTCOME
     // ==========================================
 
-    const status = response.status;
-
-    if (
-      response.taskId &&
-      (
-        status === "completed" ||
-        status === "partially_completed" ||
-        status === "failed" ||
-        status === "inconclusive" ||
-        status === "cancelled"
-      )
-    ) {
-      useAgentStore.getState().setTaskOutcome({
-        taskId: response.taskId,
-        status,
-        result: response.result,
-        error: response.error,
-      });
-
-      console.log("[Agent] Final task outcome:", {
-        taskId: response.taskId,
-        status,
-        result: response.result,
-        error: response.error,
-      });
-
+    if (publishTaskOutcome(response)) {
       return;
     }
 
@@ -159,13 +209,13 @@ export async function processToolCalls(
   calls: ServerToolCall[]
 ): Promise<void> {
 
-  // Register actions requiring human approval.
   const waiting = calls.filter(
     (call) =>
       call.requiresApproval &&
       !pendingApprovals.has(call.id) &&
       !executedActions.has(call.id) &&
-      !processingActions.has(call.id)
+      !processingActions.has(call.id) &&
+      !blockedActions.has(call.id)
   );
 
   if (waiting.length > 0) {
@@ -176,10 +226,12 @@ export async function processToolCalls(
     useAgentStore.getState().addPending(waiting);
   }
 
-  // Execute safe actions sequentially.
-  // Every action still requires backend authorization.
+  // Execute only actions that are not blocked.
   for (const call of calls) {
-    if (!call.requiresApproval) {
+    if (
+      !call.requiresApproval &&
+      !blockedActions.has(call.id)
+    ) {
       await runAndReport(call);
     }
   }

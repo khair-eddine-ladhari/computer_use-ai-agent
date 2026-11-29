@@ -97,7 +97,19 @@ async function getBatchVerification(
 
   return { status: "verified" as const, logs };
 }
-// Called under the existing per-task mutex. Never replan a rejected batch.
+// Called under the existing per-task mutex. Only unclaimed actions are blocked.
+const STEP_LIMIT_MESSAGE = "Maximum execution step limit reached.";
+
+async function blockBudgetPendingActions(taskId: string, batchNumber: number): Promise<string[]> {
+  await AuditLog.updateMany(
+    { taskId, batchNumber, result: "pending" },
+    { $set: { result: "blocked", message: STEP_LIMIT_MESSAGE } }
+  );
+  const blocked = await AuditLog.find({ taskId, batchNumber, result: "blocked" }).select("_id").lean();
+  return blocked.map(log => String(log._id));
+}
+
+// Called under the existing per-task mutex. Never replan a blocked batch.
 async function settleRejectedBatch(taskId: string, batchNumber: number) {
   const batch = await getBatchVerification(taskId, batchNumber);
   const logs = batch.logs;
@@ -123,12 +135,15 @@ async function settleRejectedBatch(taskId: string, batchNumber: number) {
   const blocked = logs.filter(l => l.result === "blocked");
   const unresolved = logs.filter(l => l.result !== "blocked" &&
     !(l.result === "success" && l.verificationStatus === "verified"));
-  const rejected = blocked.map(l => describeCall({tool: l.tool, args: l.args as Record<string, unknown>}));
-  const status = unresolved.length ? "inconclusive" : verified.length ? "partially_completed" : "cancelled";
+  const budgetBlocked = blocked.filter(l => l.message === STEP_LIMIT_MESSAGE);
+  const rejected = blocked.filter(l => l.message !== STEP_LIMIT_MESSAGE).map(l => describeCall({tool: l.tool, args: l.args as Record<string, unknown>}));
+  const budgetDescriptions = budgetBlocked.map(l => describeCall({tool: l.tool, args: l.args as Record<string, unknown>}));
+  const status: TaskStatus = unresolved.length ? "inconclusive" : verified.length ? "partially_completed" : budgetBlocked.length ? "failed" : "cancelled";
   const result = [
     verified.length ? summarizeVerifiedActions(verified) : "",
-    `Rejected or blocked: ${rejected.join("; ")}.`,
-    unresolved.length ? "Other actions failed or could not be verified. No automatic correction was attempted after rejection." : "",
+    rejected.length ? `Rejected or blocked: ${rejected.join("; ")}.` : "",
+    budgetDescriptions.length ? `Blocked by execution limit: ${budgetDescriptions.join("; ")}.` : "",
+    unresolved.length ? "Other actions failed or could not be verified. No automatic correction was attempted after blocking." : "",
     status === "cancelled" ? "Task cancelled." : ""
   ].filter(Boolean).join(" ");
   const task = await Task.findOneAndUpdate(filter, {
@@ -624,8 +639,17 @@ router.post("/actions/:id/authorize", serializeAction(async (req: Request<{ id: 
     if (!mongoose.isValidObjectId(id)) { res.status(400).json({error: "Invalid action id"}); return; }
     const action = await AuditLog.findById(id);
     const task = action?.taskId ? await Task.findById(action.taskId) : null;
-    if (!action || !task || !["running", "waiting_approval"].includes(task.status) || task.batchNumber !== action.batchNumber || task.currentStep >= task.maxSteps) {
-      res.status(409).json({error: "Task is inactive, outdated or at its step limit"}); return;
+    if (!action || !task || !["running", "waiting_approval"].includes(task.status) || task.batchNumber !== action.batchNumber) {
+      res.status(409).json({error: "Task is inactive or outdated"}); return;
+    }
+    if (task.currentStep >= task.maxSteps) {
+      const blockedActionIds = await blockBudgetPendingActions(String(task._id), task.batchNumber);
+      await settleRejectedBatch(String(task._id), task.batchNumber);
+      const latest = await Task.findById(task._id).lean();
+      res.status(409).json({ok: false, error: STEP_LIMIT_MESSAGE,
+        taskId: String(task._id), status: latest?.status ?? null,
+        result: latest?.result ?? null, blockedActionIds, toolCalls: []});
+      return;
     }
     const claimed = await AuditLog.findOneAndUpdate(
       {_id: id, result: "pending", $or: [{requiresApproval: false}, {approved: true}]},
@@ -779,6 +803,7 @@ router.post(
       if (!finalized.matchedCount) { res.status(409).json({error: "Action already finalized"}); return; }
 
 let nextActions: ClientAction[] = [];
+let blockedActionIds: string[] = [];
 
 // Update the task associated with this action.
 if (log.taskId) {
@@ -821,6 +846,12 @@ task.lastActionMessage = [
         status: "running",
       } }
     );
+
+// Exhausted budget: block pending actions before checking batch completion.
+// Already executing actions remain untouched and can report normally.
+if (updated.matchedCount > 0 && task.currentStep >= task.maxSteps) {
+  blockedActionIds = await blockBudgetPendingActions(String(task._id), task.batchNumber);
+}
 
 const finished = updated.matchedCount > 0 && await isBatchFinished(
   String(task._id),
@@ -922,6 +953,7 @@ res.json({
   agentCallCount: latestTask?.agentCallCount ?? null,
   maxAgentCalls: latestTask?.maxAgentCalls ?? null,
   toolCalls: nextActions,
+  blockedActionIds,
   result: latestTask?.result ?? null,
   error: latestTask?.error ?? null,
 });

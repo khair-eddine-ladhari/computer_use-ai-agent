@@ -52,6 +52,8 @@ export interface ActionResultResponse {
   toolCalls: ServerToolCall[];
   result: string | null;
   error: string | null;
+
+  blockedActionIds?: string[];
 }
 
 export interface RejectionResponse
@@ -61,7 +63,13 @@ export interface RejectionResponse
 
 export interface AuthorizationResponse {
   ok: boolean;
-  error?: string;
+  error?: string | null;
+
+  taskId?: string | null;
+  status?: string | null;
+  result?: string | null;
+
+  blockedActionIds?: string[];
 }
 
 export interface ActivityEntry {
@@ -197,21 +205,45 @@ export async function authorizeAction(
       }
     );
 
-    const data = (await res.json()) as {
-      ok?: boolean;
-      error?: string;
-    };
+    const data =
+      (await res.json()) as Partial<AuthorizationResponse>;
 
+    const blockedActionIds = Array.isArray(
+      data.blockedActionIds
+    )
+      ? data.blockedActionIds.filter(
+          (id): id is string => typeof id === "string"
+        )
+      : [];
+
+    // Preserve backend information even when
+    // execution authorization is denied.
     if (!res.ok || data.ok !== true) {
       return {
         ok: false,
+
+        taskId: data.taskId ?? null,
+        status: data.status ?? null,
+        result: data.result ?? null,
+
+        blockedActionIds,
+
         error:
           data.error ??
           `Execution authorization denied: ${res.status}`,
       };
     }
 
-    return { ok: true };
+    return {
+      ok: true,
+
+      taskId: data.taskId ?? null,
+      status: data.status ?? null,
+      result: data.result ?? null,
+      error: data.error ?? null,
+
+      blockedActionIds,
+    };
 
   } finally {
     clearTimeout(timeout);
@@ -245,7 +277,7 @@ export async function approveAction(
 }
 
 // ==========================================
-// REJECT ACTION AND CANCEL TASK
+// REJECT INDIVIDUAL ACTION
 // ==========================================
 
 export async function rejectAction(
