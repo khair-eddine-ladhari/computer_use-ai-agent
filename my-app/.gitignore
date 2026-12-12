@@ -41,3 +41,8 @@ build/
 *.webp
 *.jpg
 !web/public/**
+
+# Generated Next.js build and Playwright results
+/.next/
+/test-results/
+/playwright-report/

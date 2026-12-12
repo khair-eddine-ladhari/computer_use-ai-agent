@@ -1,0 +1,111 @@
+name: Computer Agent Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: server-web
+
+    env:
+      NODE_ENV: test
+
+      # MongoDB is supplied by the service below.
+      # Skip the unused memory-server package's binary download.
+      MONGOMS_DISABLE_POSTINSTALL: "true"
+
+    services:
+      mongodb:
+        image: mongo:8.0
+
+        ports:
+          - 27017:27017
+
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ ping: 1 })'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: server-web/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Check backend TypeScript
+        run: npx tsc --noEmit
+
+      - name: Run backend tests
+        run: >-
+          node --test
+          --test-concurrency=1
+          -r ts-node/register
+          src/services/verifyAction.test.ts
+          src/tests/concurrency.test.ts
+          src/tests/agentWorkflow.test.ts
+          src/tests/recovery.test.ts
+
+  browser-tests:
+    name: Browser tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        working-directory: my-app
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: my-app/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run browser tests
+        run: npx playwright test
+
+      - name: Upload browser failure details
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: playwright-failure-details
+          path: my-app/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
