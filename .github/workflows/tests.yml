@@ -150,13 +150,12 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
-
       - name: Set up UV
-  uses: astral-sh/setup-uv@v10.4.2
-  with:
-    python-version: "3.13"
-    enable-cache: true
-    version: latest-known
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          version: latest-known
 
       - name: Install locked dependencies
         run: uv sync --locked --no-dev
