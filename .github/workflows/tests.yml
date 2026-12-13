@@ -70,6 +70,7 @@ jobs:
           src/tests/recovery.test.ts
           src/tests/recovery.test.ts
           src/tests/authorization.test.ts
+          src/tests/cors.test.ts
 
   browser-tests:
     name: Browser tests
