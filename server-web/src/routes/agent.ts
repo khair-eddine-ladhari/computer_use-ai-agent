@@ -12,6 +12,7 @@ import {
   agentMessageSchema,
   agentResponseSchema,
 } from "../schemas/agent";
+import { actionResultSchema } from "../schemas/actionResult";
 const router = express.Router();
 router.use(requireAuth);
 
@@ -472,15 +473,13 @@ router.post("/actions/:id/result", serializeAction(async (
   try {
     const ownerId: string = res.locals.auth.userId;
     const { id } = req.params;
-    const { result, message, desktop } = req.body ?? {};
-    if (result !== "success" && result !== "failed") { res.status(400).json({ error: "result must be 'success' or 'failed'" }); return; }
-    const validDesktop = desktop !== null && typeof desktop === "object" && !Array.isArray(desktop) &&
-      JSON.stringify(desktop).length <= 4000 && Array.isArray((desktop as Record<string, unknown>).openWindows) &&
-      ((desktop as Record<string, unknown>).openWindows as unknown[]).every(w =>
-        w !== null && typeof w === "object" && !Array.isArray(w) &&
-        typeof (w as Record<string, unknown>).app === "string" &&
-        typeof (w as Record<string, unknown>).minimized === "boolean" &&
-        typeof (w as Record<string, unknown>).focused === "boolean");
+    const parsedResult = actionResultSchema.safeParse(req.body);
+    if (!parsedResult.success) {
+      res.status(400).json({ error: "Invalid action result" });
+      return;
+    }
+    const { result, message, desktop } = parsedResult.data;
+    const validDesktop = desktop !== null && desktop !== undefined;
     const log = await AuditLog.findOne({ ownerId, _id: id, result: "executing" });
     if (!log) { res.status(409).json({ error: "Action was not authorized or is already finished" }); return; }
     const verification = validDesktop

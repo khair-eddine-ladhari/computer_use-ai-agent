@@ -1,4 +1,5 @@
-name: Computer Agent Tests
+
+name: Computer Agent CI
 
 on:
   push:
@@ -13,6 +14,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+
+  # ==========================================
+  # EXPRESS BACKEND
+  # ==========================================
+
   backend-tests:
     name: Backend tests
     runs-on: ubuntu-24.04
@@ -24,9 +30,6 @@ jobs:
 
     env:
       NODE_ENV: test
-
-      # MongoDB is supplied by the service below.
-      # Skip the unused memory-server package's binary download.
       MONGOMS_DISABLE_POSTINSTALL: "true"
 
     services:
@@ -53,11 +56,17 @@ jobs:
           cache: npm
           cache-dependency-path: server-web/package-lock.json
 
-      - name: Install backend dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Check backend TypeScript
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Check TypeScript
         run: npx tsc --noEmit
+
+      - name: Build backend
+        run: npx tsc
 
       - name: Run backend tests
         run: >-
@@ -68,15 +77,18 @@ jobs:
           src/tests/concurrency.test.ts
           src/tests/agentWorkflow.test.ts
           src/tests/recovery.test.ts
-          src/tests/recovery.test.ts
           src/tests/authorization.test.ts
-          src/tests/cors.test.ts
           src/tests/cors.test.ts
           src/tests/rateLimit.test.ts
           src/tests/validation.test.ts
+          src/tests/actionResult.test.ts
+
+  # ==========================================
+  # NEXT.JS FRONTEND
+  # ==========================================
 
   browser-tests:
-    name: Browser tests
+    name: Frontend and browser tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -95,10 +107,13 @@ jobs:
           cache: npm
           cache-dependency-path: my-app/package-lock.json
 
-      - name: Install frontend dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Install Chromium and system dependencies
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
       - name: Build frontend
@@ -107,7 +122,7 @@ jobs:
       - name: Run browser tests
         run: npx playwright test
 
-      - name: Upload browser failure details
+      - name: Upload failure details
         if: failure()
         uses: actions/upload-artifact@v6
         with:
@@ -115,3 +130,54 @@ jobs:
           path: my-app/test-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  # ==========================================
+  # PYTHON AI BACKEND
+  # ==========================================
+
+  python-tests:
+    name: Python agent checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        working-directory: server-agent
+
+    env:
+      AGENT_INTERNAL_TOKEN: ci-test-token-not-for-production
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up UV
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Check Python application
+        run: |
+          uv run --locked python - <<'PY'
+          from fastapi.testclient import TestClient
+          from main import app
+
+          client = TestClient(app)
+
+          health = client.get("/health")
+          assert health.status_code == 200
+          assert health.json()["status"] == "ok"
+
+          unauthorized = client.post(
+              "/api/agent/message",
+              json={}
+          )
+
+          assert unauthorized.status_code == 401
+
+          print("Python health and authentication checks passed")
+          PY
