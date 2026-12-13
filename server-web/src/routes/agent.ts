@@ -441,7 +441,12 @@ router.post(
 
       const agentRes = await fetch(`${AGENT_SERVER_URL}/api/agent/message`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        
+headers: {
+  "Content-Type": "application/json",
+  "X-Agent-Token": process.env.AGENT_INTERNAL_TOKEN ?? "",
+},
+
         body: JSON.stringify({
   text,
   sessionId,

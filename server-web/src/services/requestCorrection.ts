@@ -34,9 +34,12 @@ export async function requestCorrection(
     `${AGENT_SERVER_URL}/api/agent/correction`,
     {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      
+headers: {
+  "Content-Type": "application/json",
+  "X-Agent-Token": process.env.AGENT_INTERNAL_TOKEN ?? "",
+},
+
       body: JSON.stringify({
         originalGoal,
         actionResults,
