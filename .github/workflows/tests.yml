@@ -68,6 +68,8 @@ jobs:
           src/tests/concurrency.test.ts
           src/tests/agentWorkflow.test.ts
           src/tests/recovery.test.ts
+          src/tests/recovery.test.ts
+          src/tests/authorization.test.ts
 
   browser-tests:
     name: Browser tests

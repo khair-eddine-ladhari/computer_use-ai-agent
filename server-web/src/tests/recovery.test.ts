@@ -11,8 +11,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import express from "express";
-import request from "supertest";
 import mongoose from "mongoose";
+
+import {
+  authenticatedRequest,
+  TEST_OWNER,
+} from "./testAuth";
 
 import agentRouter from "../routes/agent";
 import Task from "../models/Task";
@@ -24,6 +28,7 @@ import Conversation from "../models/Conversation";
 // ==========================================
 
 const app = express();
+
 app.use(express.json());
 app.use("/api/agent", agentRouter);
 
@@ -49,7 +54,9 @@ type MockMode =
 const initialCalls: ToolCall[] = [
   {
     tool: "open_app",
-    args: { appId: "files" },
+    args: {
+      appId: "files",
+    },
   },
   {
     tool: "open_file",
@@ -72,6 +79,7 @@ const correctiveCalls: ToolCall[] = [
 
 const correctionRequests: Array<{
   originalGoal: string;
+
   actionResults: Array<{
     tool: string;
     result: string;
@@ -87,15 +95,21 @@ function jsonResponse(
   data: unknown,
   status = 200
 ): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "Content-Type": "application/json",
-    },
-  });
+  return new Response(
+    JSON.stringify(data),
+    {
+      status,
+
+      headers: {
+        "Content-Type": "application/json",
+      },
+    }
+  );
 }
 
-function mockAgent(mode: MockMode = "normal") {
+function mockAgent(
+  mode: MockMode = "normal"
+) {
   globalThis.fetch = async (input, init) => {
     const url = String(input);
 
@@ -104,15 +118,19 @@ function mockAgent(mode: MockMode = "normal") {
         reply: {
           id: randomUUID(),
           role: "agent",
-          text: "I will open the requested file.",
+          text:
+            "I will open the requested file.",
           timestamp: Date.now(),
         },
+
         toolCalls: initialCalls,
         messageType: "task",
       });
     }
 
-    if (url.endsWith("/api/agent/correction")) {
+    if (
+      url.endsWith("/api/agent/correction")
+    ) {
       const body = JSON.parse(
         String(init?.body ?? "{}")
       );
@@ -121,7 +139,9 @@ function mockAgent(mode: MockMode = "normal") {
 
       if (mode === "service_error") {
         return jsonResponse(
-          { detail: "AI service unavailable" },
+          {
+            detail: "AI service unavailable",
+          },
           503
         );
       }
@@ -130,21 +150,27 @@ function mockAgent(mode: MockMode = "normal") {
         reply: {
           id: randomUUID(),
           role: "agent",
+
           text:
             mode === "no_correction"
               ? "I cannot correct this failure."
               : "I will retry the failed action.",
+
           timestamp: Date.now(),
         },
+
         toolCalls:
           mode === "no_correction"
             ? []
             : correctiveCalls,
+
         messageType: "task",
       });
     }
 
-    throw new Error(`Unexpected AI request: ${url}`);
+    throw new Error(
+      `Unexpected AI request: ${url}`
+    );
   };
 }
 
@@ -162,7 +188,9 @@ before(async () => {
     TEST_DB
   );
 
-  console.log("Recovery test database connected");
+  console.log(
+    "Recovery test database connected"
+  );
 });
 
 afterEach(() => {
@@ -195,27 +223,40 @@ beforeEach(async () => {
 });
 
 // ==========================================
-// API HELPERS
+// AUTHENTICATED API HELPERS
 // ==========================================
 
 async function startTask() {
-  const response = await request(app)
-    .post("/api/agent/message")
-    .send({
-      text: "Open CV.pdf",
-      sessionId: "recovery-session",
-      desktop: {
-        openWindows: [],
-        files: null,
-        terminal: null,
-      },
-    });
+  const response =
+    await authenticatedRequest(app)
+      .post("/api/agent/message")
+      .send({
+        text: "Open CV.pdf",
+        sessionId: "recovery-session",
+
+        desktop: {
+          openWindows: [],
+          files: null,
+          terminal: null,
+        },
+      });
 
   assert.equal(response.status, 200);
-  assert.equal(response.body.toolCalls.length, 2);
+
+  assert.equal(
+    response.body.toolCalls.length,
+    2
+  );
+
+  const task = await Task.findById(
+    response.body.taskId
+  );
+
+  assert.equal(task?.ownerId, TEST_OWNER);
 
   return response.body as {
     taskId: string;
+
     toolCalls: Array<{
       id: string;
       tool: string;
@@ -225,7 +266,7 @@ async function startTask() {
 }
 
 function authorize(id: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${id}/authorize`
   );
 }
@@ -235,14 +276,16 @@ function report(
   status: "success" | "failed",
   desktop: Record<string, unknown>
 ) {
-  return request(app)
+  return authenticatedRequest(app)
     .post(`/api/agent/actions/${id}/result`)
     .send({
       result: status,
+
       message:
         status === "success"
           ? "Action executed"
           : "File opening failed",
+
       desktop,
     });
 }
@@ -258,24 +301,29 @@ function desktop(
         focused: true,
       },
     ],
+
     files: {
       path: "Home/Documents",
       contents: ["CV.pdf", "report.docx"],
       selectedFile,
     },
+
     terminal: null,
   };
 }
 
-// Execute the first successful action,
-// then simulate failure of the second.
+// Execute a successful action,
+// then simulate failure of the second action.
+
 async function createFailure() {
   const started = await startTask();
 
   const firstId = started.toolCalls[0].id;
   const failedId = started.toolCalls[1].id;
 
-  const firstAuth = await authorize(firstId);
+  const firstAuth =
+    await authorize(firstId);
+
   assert.equal(firstAuth.status, 200);
 
   const firstResult = await report(
@@ -286,7 +334,9 @@ async function createFailure() {
 
   assert.equal(firstResult.status, 200);
 
-  const secondAuth = await authorize(failedId);
+  const secondAuth =
+    await authorize(failedId);
+
   assert.equal(secondAuth.status, 200);
 
   const failedResult = await report(
@@ -316,7 +366,10 @@ test(
 
     const flow = await createFailure();
 
-    assert.equal(correctionRequests.length, 1);
+    assert.equal(
+      correctionRequests.length,
+      1
+    );
 
     assert.equal(
       flow.failedResult.body.toolCalls.length,
@@ -326,14 +379,21 @@ test(
     const correction =
       flow.failedResult.body.toolCalls[0];
 
-    assert.equal(correction.tool, "open_file");
+    assert.equal(
+      correction.tool,
+      "open_file"
+    );
 
-    let task = await Task.findById(flow.taskId);
+    let task = await Task.findById(
+      flow.taskId
+    );
 
     assert.equal(task?.batchNumber, 1);
     assert.equal(task?.status, "running");
+    assert.equal(task?.ownerId, TEST_OWNER);
 
     // Execute the corrective action.
+
     const authorization = await authorize(
       correction.id
     );
@@ -347,7 +407,11 @@ test(
     );
 
     assert.equal(result.status, 200);
-    assert.equal(result.body.status, "completed");
+
+    assert.equal(
+      result.body.status,
+      "completed"
+    );
 
     task = await Task.findById(flow.taskId);
 
@@ -363,18 +427,26 @@ test(
 
     assert.equal(logs.length, 3);
 
+    // Corrective actions must have the same owner.
+
+    assert.ok(
+      logs.every(
+        (log) => log.ownerId === TEST_OWNER
+      )
+    );
+
     assert.equal(
       logs.filter(
-        (l) =>
-          l.result === "success" &&
-          l.verificationStatus === "verified"
+        (log) =>
+          log.result === "success" &&
+          log.verificationStatus === "verified"
       ).length,
       2
     );
 
     assert.equal(
       logs.filter(
-        (l) => l.result === "failed"
+        (log) => log.result === "failed"
       ).length,
       1
     );
@@ -392,17 +464,22 @@ test(
 
     const flow = await createFailure();
 
-    assert.equal(correctionRequests.length, 1);
+    assert.equal(
+      correctionRequests.length,
+      1
+    );
 
-    const requestBody = correctionRequests[0];
+    const requestBody =
+      correctionRequests[0];
 
     assert.equal(
       requestBody.originalGoal,
       "Open CV.pdf"
     );
 
-    // The correction service receives
-    // both successful and failed action evidence.
+    // Correction service receives verified
+    // and failed action evidence.
+
     assert.ok(
       requestBody.actionResults.some(
         (a) =>
@@ -420,12 +497,17 @@ test(
       )
     );
 
-    // Only the failed file action is retried.
+    // Only failed action is retried.
+
     const corrections =
       flow.failedResult.body.toolCalls;
 
     assert.equal(corrections.length, 1);
-    assert.equal(corrections[0].tool, "open_file");
+
+    assert.equal(
+      corrections[0].tool,
+      "open_file"
+    );
 
     const logs = await AuditLog.find({
       taskId: flow.taskId,
@@ -433,23 +515,29 @@ test(
 
     assert.equal(
       logs.filter(
-        (l) => l.tool === "open_app"
+        (log) => log.tool === "open_app"
       ).length,
       1
     );
 
     assert.equal(
       logs.filter(
-        (l) => l.tool === "open_file"
+        (log) => log.tool === "open_file"
       ).length,
       2
     );
 
     assert.equal(
       logs.filter(
-        (l) => l.batchNumber === 1
+        (log) => log.batchNumber === 1
       ).length,
       1
+    );
+
+    assert.ok(
+      logs.every(
+        (log) => log.ownerId === TEST_OWNER
+      )
     );
   }
 );
@@ -465,7 +553,10 @@ test(
 
     const flow = await createFailure();
 
-    assert.equal(correctionRequests.length, 1);
+    assert.equal(
+      correctionRequests.length,
+      1
+    );
 
     assert.equal(
       flow.failedResult.body.toolCalls.length,
@@ -476,12 +567,18 @@ test(
       flow.taskId
     );
 
-    assert.equal(task?.status, "inconclusive");
+    assert.equal(
+      task?.status,
+      "inconclusive"
+    );
+
     assert.equal(task?.currentStep, 2);
     assert.equal(task?.agentCallCount, 2);
 
-    // It must not falsely report completion.
-    assert.notEqual(task?.status, "completed");
+    assert.notEqual(
+      task?.status,
+      "completed"
+    );
   }
 );
 
@@ -496,7 +593,10 @@ test(
 
     const flow = await createFailure();
 
-    assert.equal(correctionRequests.length, 1);
+    assert.equal(
+      correctionRequests.length,
+      1
+    );
 
     assert.equal(
       flow.failedResult.body.toolCalls.length,
@@ -514,13 +614,17 @@ test(
       /correction failed|HTTP 503/i
     );
 
-    assert.notEqual(task?.status, "completed");
+    assert.notEqual(
+      task?.status,
+      "completed"
+    );
 
     const logs = await AuditLog.find({
       taskId: flow.taskId,
     });
 
     // No additional corrective actions created.
+
     assert.equal(logs.length, 2);
   }
 );

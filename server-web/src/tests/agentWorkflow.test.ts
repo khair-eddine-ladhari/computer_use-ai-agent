@@ -11,8 +11,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import express from "express";
-import request from "supertest";
 import mongoose from "mongoose";
+
+import {
+  authenticatedRequest,
+  TEST_OWNER,
+} from "./testAuth";
 
 import agentRouter from "../routes/agent";
 import Task from "../models/Task";
@@ -24,6 +28,7 @@ import Conversation from "../models/Conversation";
 // ==========================================
 
 const app = express();
+
 app.use(express.json());
 app.use("/api/agent", agentRouter);
 
@@ -50,7 +55,9 @@ function mockAgent(toolCalls: MockToolCall[]) {
     const url = String(input);
 
     if (!url.endsWith("/api/agent/message")) {
-      throw new Error(`Unexpected fetch: ${url}`);
+      throw new Error(
+        `Unexpected fetch: ${url}`
+      );
     }
 
     return new Response(
@@ -58,14 +65,17 @@ function mockAgent(toolCalls: MockToolCall[]) {
         reply: {
           id: randomUUID(),
           role: "agent",
-          text: "I will perform the requested actions.",
+          text:
+            "I will perform the requested actions.",
           timestamp: Date.now(),
         },
+
         toolCalls,
         messageType: "task",
       }),
       {
         status: 200,
+
         headers: {
           "Content-Type": "application/json",
         },
@@ -88,7 +98,9 @@ before(async () => {
     TEST_DB
   );
 
-  console.log("Workflow test database connected");
+  console.log(
+    "Workflow test database connected"
+  );
 });
 
 afterEach(() => {
@@ -119,15 +131,16 @@ beforeEach(async () => {
 });
 
 // ==========================================
-// API HELPERS
+// AUTHENTICATED API HELPERS
 // ==========================================
 
 function sendMessage(text: string) {
-  return request(app)
+  return authenticatedRequest(app)
     .post("/api/agent/message")
     .send({
       text,
       sessionId: "workflow-session",
+
       desktop: {
         openWindows: [],
         files: null,
@@ -137,13 +150,13 @@ function sendMessage(text: string) {
 }
 
 function authorize(id: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${id}/authorize`
   );
 }
 
 function approve(id: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${id}/approve`
   );
 }
@@ -152,7 +165,7 @@ function reportResult(
   id: string,
   desktop: Record<string, unknown>
 ) {
-  return request(app)
+  return authenticatedRequest(app)
     .post(`/api/agent/actions/${id}/result`)
     .send({
       result: "success",
@@ -173,11 +186,13 @@ function filesDesktop(
         focused: true,
       },
     ],
+
     files: {
       path,
       contents: ["CV.pdf", "report.docx"],
       selectedFile,
     },
+
     terminal: null,
   };
 }
@@ -192,7 +207,9 @@ test(
     mockAgent([
       {
         tool: "open_app",
-        args: { appId: "files" },
+        args: {
+          appId: "files",
+        },
       },
       {
         tool: "open_folder",
@@ -210,6 +227,7 @@ test(
     ]);
 
     // Step 1: User requests a task.
+
     const message = await sendMessage(
       "Open Documents and select CV.pdf"
     );
@@ -220,22 +238,27 @@ test(
 
     assert.equal(toolCalls.length, 3);
 
-    // Task must not be completed yet.
     let task = await Task.findById(taskId);
 
     assert.equal(task?.status, "running");
+    assert.equal(task?.ownerId, TEST_OWNER);
 
     // Step 2: Execute simulated frontend actions.
+
     const snapshots = [
       filesDesktop("Home"),
       filesDesktop("Home/Documents"),
-      filesDesktop("Home/Documents", "CV.pdf"),
+      filesDesktop(
+        "Home/Documents",
+        "CV.pdf"
+      ),
     ];
 
     for (let i = 0; i < toolCalls.length; i++) {
       const id = toolCalls[i].id;
 
-      const authorization = await authorize(id);
+      const authorization =
+        await authorize(id);
 
       assert.equal(
         authorization.status,
@@ -258,10 +281,12 @@ test(
     }
 
     // Step 3: Verify MongoDB state.
+
     task = await Task.findById(taskId);
 
     assert.equal(task?.status, "completed");
     assert.equal(task?.currentStep, 3);
+    assert.equal(task?.ownerId, TEST_OWNER);
 
     const logs = await AuditLog.find({
       taskId,
@@ -277,24 +302,31 @@ test(
       )
     );
 
+    assert.ok(
+      logs.every(
+        (log) => log.ownerId === TEST_OWNER
+      )
+    );
+
     // Step 4: Verify conversation history.
+
     const conversation =
       await Conversation.findOne({
+        ownerId: TEST_OWNER,
         sessionId: "workflow-session",
       });
 
     assert.ok(conversation);
 
-    
-assert.ok(
-  conversation.messages.some(
-    (m) =>
-      m.role === "agent" &&
-      m.text === task?.result
-  ),
-  "Final conversation message must match the verified task result"
-);
+    assert.ok(
+      conversation.messages.some(
+        (m) =>
+          m.role === "agent" &&
+          m.text === task?.result
+      ),
 
+      "Final conversation message must match the verified task result"
+    );
   }
 );
 
@@ -308,7 +340,9 @@ test(
     mockAgent([
       {
         tool: "run_command",
-        args: { command: "whoami" },
+        args: {
+          command: "whoami",
+        },
       },
     ]);
 
@@ -321,6 +355,7 @@ test(
     const { taskId, toolCalls } = message.body;
 
     assert.equal(toolCalls.length, 1);
+
     assert.equal(
       toolCalls[0].requiresApproval,
       true
@@ -328,8 +363,10 @@ test(
 
     const id = toolCalls[0].id;
 
-    // Must reject execution before approval.
+    // Execution must fail before approval.
+
     const denied = await authorize(id);
+
     assert.equal(denied.status, 409);
 
     let task = await Task.findById(taskId);
@@ -339,15 +376,20 @@ test(
       "waiting_approval"
     );
 
+    assert.equal(task?.ownerId, TEST_OWNER);
+
     // Human approval.
+
     const approval = await approve(id);
+
     assert.equal(approval.status, 200);
 
-    // Authorization now succeeds.
     const authorized = await authorize(id);
+
     assert.equal(authorized.status, 200);
 
     // Simulate frontend terminal result.
+
     const result = await reportResult(id, {
       openWindows: [
         {
@@ -356,9 +398,12 @@ test(
           focused: true,
         },
       ],
+
       files: null,
+
       terminal: {
         lastLines: ["$ whoami", "user"],
+
         lastExecution: {
           actionId: id,
           command: "whoami",
@@ -380,10 +425,13 @@ test(
     const log = await AuditLog.findById(id);
 
     assert.equal(log?.approved, true);
+
     assert.equal(
       log?.verificationStatus,
       "verified"
     );
+
+    assert.equal(log?.ownerId, TEST_OWNER);
   }
 );
 
@@ -401,13 +449,18 @@ test(
     );
 
     assert.equal(message.status, 200);
-    assert.equal(message.body.toolCalls.length, 0);
+
+    assert.equal(
+      message.body.toolCalls.length,
+      0
+    );
 
     const task = await Task.findById(
       message.body.taskId
     );
 
     assert.equal(task?.status, "completed");
+    assert.equal(task?.ownerId, TEST_OWNER);
 
     const logs = await AuditLog.find({
       taskId: message.body.taskId,

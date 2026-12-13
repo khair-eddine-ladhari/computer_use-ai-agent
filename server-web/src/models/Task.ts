@@ -13,6 +13,7 @@ export type TaskStatus =
   | "cancelled";
 
 export interface ITask extends Document {
+  ownerId?: string;
   sessionId: string;
   goal: string;
   status: TaskStatus;
@@ -51,6 +52,13 @@ export interface ITask extends Document {
 
 const TaskSchema = new Schema<ITask>(
   {
+    // Resource ownership
+    ownerId: {
+      type: String,
+      immutable: true,
+      index: true,
+    },
+
     sessionId: {
       type: String,
       required: true,
@@ -161,7 +169,19 @@ const TaskSchema = new Schema<ITask>(
   { timestamps: true }
 );
 
-// Quickly find active tasks belonging to a session.
-TaskSchema.index({ sessionId: 1, status: 1 });
+// Session and task status queries
+TaskSchema.index({
+  sessionId: 1,
+  status: 1,
+});
 
-export default mongoose.model<ITask>("Task", TaskSchema);
+// User ownership queries
+TaskSchema.index({
+  ownerId: 1,
+  sessionId: 1,
+});
+
+export default mongoose.model<ITask>(
+  "Task",
+  TaskSchema
+);

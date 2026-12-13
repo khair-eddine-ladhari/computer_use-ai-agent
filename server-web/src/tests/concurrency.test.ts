@@ -10,8 +10,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import express from "express";
-import request from "supertest";
 import mongoose from "mongoose";
+
+import {
+  authenticatedRequest,
+  TEST_OWNER,
+} from "./testAuth";
 
 import agentRouter from "../routes/agent";
 import Task from "../models/Task";
@@ -27,8 +31,8 @@ const app = express();
 app.use(express.json());
 app.use("/api/agent", agentRouter);
 
-// Unique database for this test run.
-// Never connect tests to the development DB.
+// Isolated test database.
+
 const TEST_DB =
   "computer_agent_test_" +
   randomUUID().replace(/-/g, "");
@@ -55,8 +59,6 @@ before(async () => {
   );
 });
 
-// Delete only the unique database created
-// by this test run.
 after(async () => {
   try {
     if (
@@ -70,7 +72,6 @@ after(async () => {
   }
 });
 
-// Reset collections before each test.
 beforeEach(async () => {
   await Promise.all([
     Task.deleteMany({}),
@@ -94,10 +95,16 @@ async function createAction(
   let task;
 
   if (options.taskId) {
-    task = await Task.findById(options.taskId);
+    task = await Task.findOne({
+      _id: options.taskId,
+      ownerId: TEST_OWNER,
+    });
+
     assert.ok(task);
+
   } else {
     task = await Task.create({
+      ownerId: TEST_OWNER,
       sessionId: "test-session",
       goal: "Test computer actions",
       status: options.status ?? "running",
@@ -108,6 +115,7 @@ async function createAction(
   }
 
   const action = await AuditLog.create({
+    ownerId: TEST_OWNER,
     sessionId: task.sessionId,
     taskId: String(task._id),
     batchNumber: task.batchNumber,
@@ -121,8 +129,10 @@ async function createAction(
       : { appId: "files" },
 
     result: "pending",
+
     requiresApproval:
       options.requiresApproval ?? false,
+
     approved: false,
     timestamp: Date.now(),
   });
@@ -134,19 +144,19 @@ async function createAction(
 }
 
 function authorize(actionId: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${actionId}/authorize`
   );
 }
 
 function approve(actionId: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${actionId}/approve`
   );
 }
 
 function reject(actionId: string) {
-  return request(app).post(
+  return authenticatedRequest(app).post(
     `/api/agent/actions/${actionId}/reject`
   );
 }
@@ -212,15 +222,8 @@ test(
     const secondTask =
       await Task.findById(second.taskId);
 
-    assert.equal(
-      firstTask?.currentStep,
-      1
-    );
-
-    assert.equal(
-      secondTask?.currentStep,
-      1
-    );
+    assert.equal(firstTask?.currentStep, 1);
+    assert.equal(secondTask?.currentStep, 1);
   }
 );
 
@@ -239,10 +242,7 @@ test(
     const beforeApproval =
       await authorize(actionId);
 
-    assert.equal(
-      beforeApproval.status,
-      409
-    );
+    assert.equal(beforeApproval.status, 409);
 
     const approval =
       await approve(actionId);
@@ -252,18 +252,12 @@ test(
     const afterApproval =
       await authorize(actionId);
 
-    assert.equal(
-      afterApproval.status,
-      200
-    );
+    assert.equal(afterApproval.status, 200);
 
     const action =
       await AuditLog.findById(actionId);
 
-    assert.equal(
-      action?.approved,
-      true
-    );
+    assert.equal(action?.approved, true);
 
     assert.equal(
       action?.result,
@@ -287,31 +281,18 @@ test(
     const rejection =
       await reject(actionId);
 
-    assert.equal(
-      rejection.status,
-      200
-    );
+    assert.equal(rejection.status, 200);
 
     const authorization =
       await authorize(actionId);
 
-    assert.equal(
-      authorization.status,
-      409
-    );
+    assert.equal(authorization.status, 409);
 
     const action =
       await AuditLog.findById(actionId);
 
-    assert.equal(
-      action?.result,
-      "blocked"
-    );
-
-    assert.equal(
-      action?.approved,
-      false
-    );
+    assert.equal(action?.result, "blocked");
+    assert.equal(action?.approved, false);
   }
 );
 
@@ -347,10 +328,7 @@ test(
     const task =
       await Task.findById(first.taskId);
 
-    assert.equal(
-      task?.currentStep,
-      1
-    );
+    assert.equal(task?.currentStep, 1);
 
     const actions = await AuditLog.find({
       taskId: first.taskId,
@@ -379,37 +357,35 @@ test(
     const { actionId } =
       await createAction();
 
-    const response = await request(app)
-      .post(
-        `/api/agent/actions/${actionId}/result`
-      )
-      .send({
-        result: "success",
-        message: "Application opened",
+    const response =
+      await authenticatedRequest(app)
+        .post(
+          `/api/agent/actions/${actionId}/result`
+        )
+        .send({
+          result: "success",
+          message: "Application opened",
 
-        desktop: {
-          openWindows: [
-            {
-              app: "files",
-              minimized: false,
-              focused: true,
-            },
-          ],
+          desktop: {
+            openWindows: [
+              {
+                app: "files",
+                minimized: false,
+                focused: true,
+              },
+            ],
 
-          files: null,
-          terminal: null,
-        },
-      });
+            files: null,
+            terminal: null,
+          },
+        });
 
     assert.equal(response.status, 409);
 
     const action =
       await AuditLog.findById(actionId);
 
-    assert.equal(
-      action?.result,
-      "pending"
-    );
+    assert.equal(action?.result, "pending");
 
     assert.equal(
       action?.verificationStatus,

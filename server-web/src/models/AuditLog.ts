@@ -13,6 +13,7 @@ export type AuditResult =
   | "blocked";
 
 export interface IAuditLog extends Document {
+  ownerId?: string;
   sessionId: string;
   taskId?: string;
   batchNumber: number;
@@ -37,7 +38,11 @@ export interface IAuditLog extends Document {
   desktopAfter?: Record<string, unknown>;
 
   // Verification
-  verificationStatus?: "verified" | "failed" | "unknown";
+  verificationStatus?:
+    | "verified"
+    | "failed"
+    | "unknown";
+
   verificationMessage?: string;
 }
 
@@ -46,6 +51,13 @@ export interface IAuditLog extends Document {
 // ==========================================
 
 const AuditLogSchema = new Schema<IAuditLog>({
+  // Resource ownership
+  ownerId: {
+    type: String,
+    immutable: true,
+    index: true,
+  },
+
   sessionId: {
     type: String,
     required: true,
@@ -151,11 +163,17 @@ const AuditLogSchema = new Schema<IAuditLog>({
   },
 });
 
-// Optimize batch verification and pending action queries.
+// Optimize batch verification and pending actions
 AuditLogSchema.index({
   taskId: 1,
   batchNumber: 1,
   result: 1,
+});
+
+// User-specific activity queries
+AuditLogSchema.index({
+  ownerId: 1,
+  sessionId: 1,
 });
 
 export default mongoose.model<IAuditLog>(

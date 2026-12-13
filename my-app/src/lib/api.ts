@@ -3,6 +3,7 @@ import type { ChatMessage } from "@/agent/types";
 import type { ServerToolCall } from "@/agent/actions";
 import { getDesktopSnapshot } from "@/lib/snapshot";
 import type { DesktopSnapshot } from "@/lib/snapshot";
+import { useAuthStore } from "@/store/authStore";
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
@@ -16,6 +17,44 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
+}
+
+// ==========================================
+// AUTHENTICATED FETCH
+// ==========================================
+
+async function authenticatedFetch(
+  url: string,
+  options: RequestInit = {}
+): Promise<Response> {
+  const token = useAuthStore.getState().token;
+
+  if (!token) {
+    throw new ApiError("Authentication required");
+  }
+
+  const headers = new Headers(options.headers);
+
+  headers.set("Authorization", `Bearer ${token}`);
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+    cache: "no-store",
+  });
+
+  // Invalid or expired JWT
+  if (response.status === 401) {
+    if (useAuthStore.getState().token === token) {
+      useAuthStore.getState().logout();
+    }
+
+    throw new ApiError(
+      "Session expired. Please sign in again."
+    );
+  }
+
+  return response;
 }
 
 // ==========================================
@@ -104,7 +143,7 @@ export async function sendMessageToAgent(
   );
 
   try {
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `${API_BASE_URL}/api/agent/message`,
       {
         method: "POST",
@@ -138,7 +177,7 @@ export async function sendMessageToAgent(
 // ==========================================
 
 export async function loadHistory(): Promise<ChatMessage[]> {
-  const res = await fetch(
+  const res = await authenticatedFetch(
     `${API_BASE_URL}/api/agent/history/${getSessionId()}`
   );
 
@@ -165,7 +204,7 @@ export async function loadHistory(): Promise<ChatMessage[]> {
 // ==========================================
 
 export async function loadActivity(): Promise<ActivityEntry[]> {
-  const res = await fetch(
+  const res = await authenticatedFetch(
     `${API_BASE_URL}/api/agent/activity/${getSessionId()}`
   );
 
@@ -193,7 +232,7 @@ export async function authorizeAction(
   );
 
   try {
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `${API_BASE_URL}/api/agent/actions/${id}/authorize`,
       {
         method: "POST",
@@ -258,7 +297,7 @@ export async function approveAction(
   id: string
 ): Promise<boolean> {
   try {
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `${API_BASE_URL}/api/agent/actions/${id}/approve`,
       {
         method: "POST",
@@ -291,7 +330,7 @@ export async function rejectAction(
   );
 
   try {
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `${API_BASE_URL}/api/agent/actions/${id}/reject`,
       {
         method: "POST",
@@ -315,7 +354,7 @@ export async function rejectAction(
     if (!response.ok) {
       throw new ApiError(
         response.error ??
-        "Action rejection was not confirmed."
+          "Action rejection was not confirmed."
       );
     }
 
@@ -344,7 +383,7 @@ export async function reportActionResult(
   );
 
   try {
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `${API_BASE_URL}/api/agent/actions/${id}/result`,
       {
         method: "POST",

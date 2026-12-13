@@ -1,12 +1,33 @@
-import { test, expect, type Page } from "@playwright/test";
+
+import {
+  test,
+  expect,
+  type Page,
+} from "@playwright/test";
 
 // ==========================================
 // TEST DATA
 // ==========================================
 
-const FILE_ACTION_ID = "507f1f77bcf86cd799439011";
-const TERMINAL_ACTION_ID = "507f1f77bcf86cd799439012";
-const TASK_ID = "507f1f77bcf86cd799439013";
+const FILE_ACTION_ID =
+  "507f1f77bcf86cd799439011";
+
+const TERMINAL_ACTION_ID =
+  "507f1f77bcf86cd799439012";
+
+const TASK_ID =
+  "507f1f77bcf86cd799439013";
+
+const TEST_USER = {
+  id: "507f1f77bcf86cd799439099",
+  name: "Browser Test",
+  email: "browser@example.com",
+};
+
+const TEST_PASSWORD =
+  "BrowserDemoPassword2026!";
+
+const TEST_TOKEN = "mock-browser-jwt";
 
 const AGENT_INPUT_PLACEHOLDER =
   "Ask the agent to do something...";
@@ -14,30 +35,35 @@ const AGENT_INPUT_PLACEHOLDER =
 const PREVIEW_MESSAGE =
   "Preview isn't available in this simulated desktop.";
 
-type AgentScenario = "open-files" | "terminal";
+type AgentScenario =
+  | "open-files"
+  | "terminal";
 
 // ==========================================
 // BROWSER DIAGNOSTICS
-// Runs before each test navigates to the page.
 // ==========================================
 
 test.beforeEach(async ({ page }) => {
-  // JavaScript exceptions inside the browser.
   page.on("pageerror", (error) => {
-    console.log("[Browser error]", error.message);
+    console.log(
+      "[Browser error]",
+      error.message
+    );
   });
 
-  // Errors printed by the application or browser.
   page.on("console", (message) => {
     if (message.type() === "error") {
-      console.log("[Console error]", message.text());
+      console.log(
+        "[Console error]",
+        message.text()
+      );
     }
   });
 
-  // JavaScript requests that fail before receiving
-  // an HTTP response.
   page.on("requestfailed", (request) => {
-    if (request.resourceType() === "script") {
+    if (
+      request.resourceType() === "script"
+    ) {
       console.log(
         "[Script download failed]",
         request.url(),
@@ -46,13 +72,15 @@ test.beforeEach(async ({ page }) => {
     }
   });
 
-  // JavaScript requests that receive an HTTP error,
-  // such as 404 or 500.
   page.on("response", (response) => {
     const isScript =
-      response.request().resourceType() === "script";
+      response.request().resourceType() ===
+      "script";
 
-    if (isScript && response.status() >= 400) {
+    if (
+      isScript &&
+      response.status() >= 400
+    ) {
       console.log(
         "[Script HTTP error]",
         response.status(),
@@ -63,7 +91,72 @@ test.beforeEach(async ({ page }) => {
 });
 
 // ==========================================
-// HELPERS — DOCK AND AGENT WINDOW
+// MOCK CORS HEADERS
+// ==========================================
+
+const corsHeaders = {
+  "access-control-allow-origin": "*",
+
+  "access-control-allow-methods":
+    "GET, POST, OPTIONS",
+
+  "access-control-allow-headers":
+    "Content-Type, Authorization",
+};
+
+// ==========================================
+// MOCK AUTHENTICATION
+// ==========================================
+
+async function mockAuthentication(
+  page: Page
+) {
+  await page.route(
+    "**/api/auth/login",
+    async (route) => {
+      const request = route.request();
+
+      if (request.method() === "OPTIONS") {
+        return route.fulfill({
+          status: 204,
+          headers: corsHeaders,
+        });
+      }
+
+      const body = request.postDataJSON();
+
+      if (
+        body.email !== TEST_USER.email ||
+        body.password !== TEST_PASSWORD
+      ) {
+        return route.fulfill({
+          status: 401,
+          headers: corsHeaders,
+          contentType: "application/json",
+
+          body: JSON.stringify({
+            error: "Invalid email or password",
+          }),
+        });
+      }
+
+      return route.fulfill({
+        status: 200,
+        headers: corsHeaders,
+        contentType: "application/json",
+
+        body: JSON.stringify({
+          message: "Login successful",
+          token: TEST_TOKEN,
+          user: TEST_USER,
+        }),
+      });
+    }
+  );
+}
+
+// ==========================================
+// DESKTOP HELPERS
 // ==========================================
 
 function getDock(page: Page) {
@@ -73,28 +166,84 @@ function getDock(page: Page) {
   });
 }
 
-function getDockButton(page: Page, name: string) {
-  return getDock(page).getByRole("button", {
-    name,
+function getDockButton(
+  page: Page,
+  name: string
+) {
+  return getDock(page).getByRole(
+    "button",
+    {
+      name,
+      exact: true,
+    }
+  );
+}
+
+// ==========================================
+// LOGIN BEFORE EACH DESKTOP TEST
+// ==========================================
+
+async function loginToDesktop(
+  page: Page
+) {
+  await mockAuthentication(page);
+
+  await page.goto("/");
+
+  // The desktop must not be available
+  // before authentication.
+
+  await expect(
+    getDock(page)
+  ).toHaveCount(0);
+
+  await expect(
+    page.getByRole("button", {
+      name: "Sign in",
+      exact: true,
+    })
+  ).toBeVisible();
+
+  // Enter test credentials.
+
+  await page.getByLabel(
+    "Email address",
+    { exact: true }
+  ).fill(TEST_USER.email);
+
+  await page.getByLabel(
+    "Password",
+    { exact: true }
+  ).fill(TEST_PASSWORD);
+
+  await page.getByRole("button", {
+    name: "Sign in",
     exact: true,
-  });
+  }).click();
+
+  // Desktop becomes available after login.
+
+  await expect(
+    getDock(page)
+  ).toBeVisible();
 }
 
 async function openAgent(page: Page) {
-  await getDockButton(page, "Open Agent").click();
+  await getDockButton(
+    page,
+    "Open Agent"
+  ).click();
 
   await expect(
-    page.getByPlaceholder(AGENT_INPUT_PLACEHOLDER, {
-      exact: true,
-    })
+    page.getByPlaceholder(
+      AGENT_INPUT_PLACEHOLDER,
+      { exact: true }
+    )
   ).toBeVisible();
 }
 
 // ==========================================
-// MOCK BACKEND
-//
-// These browser tests use prepared API replies.
-// They do not call the real AI planner.
+// MOCK AGENT BACKEND
 // ==========================================
 
 async function mockBackend(
@@ -103,129 +252,178 @@ async function mockBackend(
 ) {
   let approved = false;
 
-  await page.route("**/api/agent/**", async (route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const path = url.pathname;
+  await page.route(
+    "**/api/agent/**",
+    async (route) => {
+      const request = route.request();
 
-    const respond = (
-      body: Record<string, unknown>,
-      status = 200
-    ) =>
-      route.fulfill({
-        status,
-        contentType: "application/json",
-        body: JSON.stringify(body),
-      });
+      const url = new URL(
+        request.url()
+      );
 
-    // Conversation history.
-    if (path.includes("/history/")) {
-      return respond({
-        messages: [],
-      });
-    }
+      const path = url.pathname;
 
-    // Activity history.
-    if (path.includes("/activity/")) {
-      return respond({
-        actions: [],
-      });
-    }
+      // Handle browser CORS preflight.
 
-    // Initial agent response.
-    if (
-      path.endsWith("/message") &&
-      request.method() === "POST"
-    ) {
-      const isTerminal = scenario === "terminal";
-
-      return respond({
-        taskId: TASK_ID,
-
-        reply: {
-          id: "mock-reply",
-          role: "agent",
-          text: isTerminal
-            ? "I need your approval to run whoami."
-            : "I will open the Files application.",
-          timestamp: Date.now(),
-        },
-
-        toolCalls: [
-          {
-            id: isTerminal
-              ? TERMINAL_ACTION_ID
-              : FILE_ACTION_ID,
-
-            tool: isTerminal
-              ? "run_command"
-              : "open_app",
-
-            args: isTerminal
-              ? { command: "whoami" }
-              : { appId: "files" },
-
-            requiresApproval: isTerminal,
-          },
-        ],
-      });
-    }
-
-    // Human approval.
-    if (path.endsWith("/approve")) {
-      approved = true;
-
-      return respond({
-        ok: true,
-      });
-    }
-
-    // Authorization before execution.
-    if (path.endsWith("/authorize")) {
-      if (scenario === "terminal" && !approved) {
-        return respond(
-          {
-            ok: false,
-            error: "Approval required",
-          },
-          409
-        );
+      if (request.method() === "OPTIONS") {
+        return route.fulfill({
+          status: 204,
+          headers: corsHeaders,
+        });
       }
 
-      return respond({
-        ok: true,
-        taskId: TASK_ID,
-        status: "running",
-        blockedActionIds: [],
-      });
+      const respond = (
+        body: Record<string, unknown>,
+        status = 200
+      ) =>
+        route.fulfill({
+          status,
+          headers: corsHeaders,
+          contentType: "application/json",
+          body: JSON.stringify(body),
+        });
+
+      // Verify that the frontend sends
+      // the authentication token.
+
+      expect(
+        request.headers()["authorization"]
+      ).toBe(`Bearer ${TEST_TOKEN}`);
+
+      // ==================================
+      // CONVERSATION HISTORY
+      // ==================================
+
+      if (path.includes("/history/")) {
+        return respond({
+          messages: [],
+        });
+      }
+
+      // ==================================
+      // ACTIVITY HISTORY
+      // ==================================
+
+      if (path.includes("/activity/")) {
+        return respond({
+          actions: [],
+        });
+      }
+
+      // ==================================
+      // INITIAL AGENT RESPONSE
+      // ==================================
+
+      if (
+        path.endsWith("/message") &&
+        request.method() === "POST"
+      ) {
+        const isTerminal =
+          scenario === "terminal";
+
+        return respond({
+          taskId: TASK_ID,
+
+          reply: {
+            id: "mock-reply",
+            role: "agent",
+
+            text: isTerminal
+              ? "I need your approval to run whoami."
+              : "I will open the Files application.",
+
+            timestamp: Date.now(),
+          },
+
+          toolCalls: [
+            {
+              id: isTerminal
+                ? TERMINAL_ACTION_ID
+                : FILE_ACTION_ID,
+
+              tool: isTerminal
+                ? "run_command"
+                : "open_app",
+
+              args: isTerminal
+                ? { command: "whoami" }
+                : { appId: "files" },
+
+              requiresApproval:
+                isTerminal,
+            },
+          ],
+        });
+      }
+
+      // ==================================
+      // HUMAN APPROVAL
+      // ==================================
+
+      if (path.endsWith("/approve")) {
+        approved = true;
+
+        return respond({
+          ok: true,
+        });
+      }
+
+      // ==================================
+      // EXECUTION AUTHORIZATION
+      // ==================================
+
+      if (path.endsWith("/authorize")) {
+        if (
+          scenario === "terminal" &&
+          !approved
+        ) {
+          return respond(
+            {
+              ok: false,
+              error: "Approval required",
+            },
+            409
+          );
+        }
+
+        return respond({
+          ok: true,
+          taskId: TASK_ID,
+          status: "running",
+          blockedActionIds: [],
+        });
+      }
+
+      // ==================================
+      // ACTION EXECUTION RESULT
+      // ==================================
+
+      if (path.endsWith("/result")) {
+        return respond({
+          ok: true,
+          taskId: TASK_ID,
+          status: "completed",
+
+          result:
+            scenario === "terminal"
+              ? "Command verified successfully."
+              : "The Files application is now open.",
+
+          error: null,
+          toolCalls: [],
+          blockedActionIds: [],
+        });
+      }
+
+      return respond(
+        {
+          error:
+            `Unexpected API route: ${path}`,
+        },
+        404
+      );
     }
-
-    // Prepared backend response to an action report.
-    if (path.endsWith("/result")) {
-      return respond({
-        ok: true,
-        taskId: TASK_ID,
-        status: "completed",
-
-        result:
-          scenario === "terminal"
-            ? "Command verified successfully."
-            : "The Files application is now open.",
-
-        error: null,
-        toolCalls: [],
-        blockedActionIds: [],
-      });
-    }
-
-    // Unexpected requests remain visible as errors.
-    return respond(
-      {
-        error: `Unexpected API route: ${path}`,
-      },
-      404
-    );
-  });
+  );
 }
 
 // ==========================================
@@ -235,7 +433,7 @@ async function mockBackend(
 test(
   "1. User can open and close Files",
   async ({ page }) => {
-    await page.goto("/");
+    await loginToDesktop(page);
 
     const dock = getDock(page);
 
@@ -249,25 +447,39 @@ test(
       "Close Files"
     );
 
-    const documents = page.getByRole("button", {
-      name: "Documents",
-      exact: true,
-    });
+    const documents = page.getByRole(
+      "button",
+      {
+        name: "Documents",
+        exact: true,
+      }
+    );
 
     await expect(dock).toBeVisible();
 
-    // Open Files using its dock button.
+    // Open Files.
+
     await openFiles.click();
 
-    // Verify the dock state and actual window content.
-    await expect(closeFiles).toBeVisible();
-    await expect(documents).toBeVisible();
+    await expect(
+      closeFiles
+    ).toBeVisible();
 
-    // Close Files using its dock button.
+    await expect(
+      documents
+    ).toBeVisible();
+
+    // Close Files.
+
     await closeFiles.click();
 
-    await expect(openFiles).toBeVisible();
-    await expect(documents).toHaveCount(0);
+    await expect(
+      openFiles
+    ).toBeVisible();
+
+    await expect(
+      documents
+    ).toHaveCount(0);
   }
 );
 
@@ -278,7 +490,7 @@ test(
 test(
   "2. User navigates to CV.pdf",
   async ({ page }) => {
-    await page.goto("/");
+    await loginToDesktop(page);
 
     await getDockButton(
       page,
@@ -295,19 +507,24 @@ test(
       exact: true,
     }).click();
 
-    const previewMessage = page.getByText(
-      PREVIEW_MESSAGE,
-      { exact: true }
-    );
+    const previewMessage =
+      page.getByText(
+        PREVIEW_MESSAGE,
+        { exact: true }
+      );
 
-    await expect(previewMessage).toBeVisible();
+    await expect(
+      previewMessage
+    ).toBeVisible();
 
     await page.getByRole("button", {
       name: "Close preview",
       exact: true,
     }).click();
 
-    await expect(previewMessage).toHaveCount(0);
+    await expect(
+      previewMessage
+    ).toHaveCount(0);
   }
 );
 
@@ -318,9 +535,13 @@ test(
 test(
   "3. Agent opens Files after a user instruction",
   async ({ page }) => {
-    await mockBackend(page, "open-files");
+    await mockBackend(
+      page,
+      "open-files"
+    );
 
-    await page.goto("/");
+    await loginToDesktop(page);
+
     await openAgent(page);
 
     const input = page.getByPlaceholder(
@@ -338,7 +559,10 @@ test(
     }).click();
 
     await expect(
-      getDockButton(page, "Close Files")
+      getDockButton(
+        page,
+        "Close Files"
+      )
     ).toBeVisible();
 
     await expect(
@@ -357,9 +581,13 @@ test(
 test(
   "4. Terminal command requires approval",
   async ({ page }) => {
-    await mockBackend(page, "terminal");
+    await mockBackend(
+      page,
+      "terminal"
+    );
 
-    await page.goto("/");
+    await loginToDesktop(page);
+
     await openAgent(page);
 
     const input = page.getByPlaceholder(
@@ -376,25 +604,33 @@ test(
       exact: true,
     }).click();
 
-    const approveButton = page.getByRole(
-      "button",
-      {
+    const approveButton =
+      page.getByRole("button", {
         name: "Approve",
         exact: true,
-      }
-    );
+      });
 
-    await expect(approveButton).toBeVisible();
-
-    // Terminal should still be closed before approval.
     await expect(
-      getDockButton(page, "Open Terminal")
+      approveButton
+    ).toBeVisible();
+
+    // Terminal must remain closed
+    // before human approval.
+
+    await expect(
+      getDockButton(
+        page,
+        "Open Terminal"
+      )
     ).toBeVisible();
 
     await approveButton.click();
 
     await expect(
-      getDockButton(page, "Close Terminal")
+      getDockButton(
+        page,
+        "Close Terminal"
+      )
     ).toBeVisible();
 
     await expect(

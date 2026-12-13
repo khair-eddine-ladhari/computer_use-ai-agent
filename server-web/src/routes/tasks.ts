@@ -1,25 +1,62 @@
+
 import { Router } from "express";
-import { createTask, updateTaskStatus, listTasks } from "../services/tasks";
+import { requireAuth } from "../middleware/auth";
+import { listTasks } from "../services/tasks";
 
 const router = Router();
 
-router.post("/", async (req, res) => {
-  const { sessionId, goal } = req.body;
-  if (!sessionId || !goal) {
-    return res.status(400).json({ error: "sessionId and goal are required" });
+// Require JWT authentication
+router.use(requireAuth);
+
+// ==========================================
+// GET USER'S TASKS
+// ==========================================
+
+router.get("/:sessionId", async (req, res, next) => {
+  try {
+    const ownerId: string = res.locals.auth.userId;
+    const { sessionId } = req.params;
+
+    if (
+      typeof sessionId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+    ) {
+      res.status(400).json({
+        error: "Invalid sessionId",
+      });
+      return;
+    }
+
+    const tasks = await listTasks(
+      ownerId,
+      sessionId
+    );
+
+    res.json(tasks);
+
+  } catch (error) {
+    next(error);
   }
-  res.json(await createTask(sessionId, goal));
 });
 
-router.get("/:sessionId", async (req, res) => {
-  res.json(await listTasks(req.params.sessionId));
+// ==========================================
+// PREVENT MANUAL TASK CREATION
+// ==========================================
+
+router.post("/", (_req, res) => {
+  res.status(405).json({
+    error: "Tasks are created through the agent",
+  });
 });
 
-router.patch("/:taskId", async (req, res) => {
-  const { status, result, error } = req.body;
-  const task = await updateTaskStatus(req.params.taskId, status, { result, error });
-  if (!task) return res.status(404).json({ error: "task not found" });
-  res.json(task);
+// ==========================================
+// PREVENT TASK STATUS MANIPULATION
+// ==========================================
+
+router.patch("/:taskId", (_req, res) => {
+  res.status(405).json({
+    error: "Task state is managed by the agent",
+  });
 });
 
 export default router;
