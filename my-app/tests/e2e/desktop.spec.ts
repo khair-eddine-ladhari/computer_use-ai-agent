@@ -111,6 +111,10 @@ const corsHeaders = {
 async function mockAuthentication(
   page: Page
 ) {
+  // ==========================================
+  // MOCK LOGIN
+  // ==========================================
+
   await page.route(
     "**/api/auth/login",
     async (route) => {
@@ -149,6 +153,53 @@ async function mockAuthentication(
           message: "Login successful",
           token: TEST_TOKEN,
           user: TEST_USER,
+        }),
+      });
+    }
+  );
+
+  // ==========================================
+  // MOCK SESSION VERIFICATION
+  // ==========================================
+
+  await page.route(
+    "**/api/auth/me",
+    async (route) => {
+      const request = route.request();
+
+      if (request.method() === "OPTIONS") {
+        return route.fulfill({
+          status: 204,
+          headers: corsHeaders,
+        });
+      }
+
+      const authorization =
+        request.headers()["authorization"];
+
+      if (
+        authorization !== `Bearer ${TEST_TOKEN}`
+      ) {
+        return route.fulfill({
+          status: 401,
+          headers: corsHeaders,
+          contentType: "application/json",
+
+          body: JSON.stringify({
+            error: "Invalid or expired token",
+          }),
+        });
+      }
+
+      return route.fulfill({
+        status: 200,
+        headers: corsHeaders,
+        contentType: "application/json",
+
+        body: JSON.stringify({
+          authenticated: true,
+          userId: TEST_USER.id,
+          role: "user",
         }),
       });
     }
@@ -229,11 +280,6 @@ async function loginToDesktop(
 }
 
 async function openAgent(page: Page) {
-  await getDockButton(
-    page,
-    "Open Agent"
-  ).click();
-
   await expect(
     page.getByPlaceholder(
       AGENT_INPUT_PLACEHOLDER,
@@ -639,5 +685,185 @@ test(
         { exact: true }
       )
     ).toBeVisible();
+  }
+);
+
+// ==========================================
+// TEST 5 — SESSION PERSISTENCE
+// ==========================================
+
+test(
+  "5. User remains authenticated after refreshing",
+  async ({ page }) => {
+    await mockBackend(page, "open-files");
+
+    await loginToDesktop(page);
+
+    const agentInput = page.getByPlaceholder(
+      AGENT_INPUT_PLACEHOLDER,
+      { exact: true }
+    );
+
+    await expect(agentInput).toBeVisible();
+
+    const savedSession = await page.evaluate(
+      () =>
+        sessionStorage.getItem(
+          "computer-agent-auth"
+        )
+    );
+
+    expect(savedSession).not.toBeNull();
+
+    // Refresh and verify authentication.
+
+    const verification = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/auth/me") &&
+        response.request().method() === "GET"
+    );
+
+    await page.reload();
+
+    const response = await verification;
+
+    expect(response.status()).toBe(200);
+
+    await expect(getDock(page)).toBeVisible();
+
+    // Agent must automatically open again.
+
+    await expect(agentInput).toBeVisible();
+
+    await expect(
+      page.getByRole("button", {
+        name: "Sign in",
+        exact: true,
+      })
+    ).toHaveCount(0);
+  }
+);
+
+// ==========================================
+// TEST 6 — LOGOUT
+// ==========================================
+
+test(
+  "6. Logout clears the authentication session",
+  async ({ page }) => {
+    await mockBackend(page, "open-files");
+
+    await loginToDesktop(page);
+
+    const logoutButton = page.getByRole(
+      "button",
+      {
+        name: "Logout",
+        exact: true,
+      }
+    );
+
+    await expect(logoutButton).toBeVisible();
+
+    await logoutButton.click();
+
+    const signInButton = page.getByRole(
+      "button",
+      {
+        name: "Sign in",
+        exact: true,
+      }
+    );
+
+    await expect(signInButton).toBeVisible();
+
+    await expect(getDock(page)).toHaveCount(0);
+
+    // Authentication must be removed.
+
+    const savedSession = await page.evaluate(
+      () =>
+        sessionStorage.getItem(
+          "computer-agent-auth"
+        )
+    );
+
+    expect(savedSession).toBeNull();
+
+    // Refreshing must not restore the user.
+
+    await page.reload();
+
+    await expect(signInButton).toBeVisible();
+
+    await expect(getDock(page)).toHaveCount(0);
+  }
+);
+
+// ==========================================
+// TEST 7 — INVALID OR EXPIRED TOKEN
+// ==========================================
+
+test(
+  "7. Invalid session redirects the user to login",
+  async ({ page }) => {
+    await mockBackend(page, "open-files");
+
+    await loginToDesktop(page);
+
+    // Simulate an invalid or expired JWT.
+
+    await page.evaluate(() => {
+      const raw = sessionStorage.getItem(
+        "computer-agent-auth"
+      );
+
+      if (!raw) {
+        throw new Error(
+          "Authentication session is missing"
+        );
+      }
+
+      const saved = JSON.parse(raw);
+
+      saved.token = "invalid-expired-token";
+
+      sessionStorage.setItem(
+        "computer-agent-auth",
+        JSON.stringify(saved)
+      );
+    });
+
+    const verification = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/auth/me") &&
+        response.request().method() === "GET"
+    );
+
+    await page.reload();
+
+    const response = await verification;
+
+    expect(response.status()).toBe(401);
+
+    await expect(
+      page.getByRole("button", {
+        name: "Sign in",
+        exact: true,
+      })
+    ).toBeVisible();
+
+    await expect(getDock(page)).toHaveCount(0);
+
+    // Invalid session must be removed.
+
+    const savedSession = await page.evaluate(
+      () =>
+        sessionStorage.getItem(
+          "computer-agent-auth"
+        )
+    );
+
+    expect(savedSession).toBeNull();
   }
 );
