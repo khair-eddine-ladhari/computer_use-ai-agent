@@ -8,7 +8,10 @@ import { requireAuth } from "../middleware/auth";
 import { requireFields } from "../middleware/validation";
 import { verifyAction } from "../services/verifyAction";
 import { requestCorrection } from "../services/requestCorrection";
-
+import {
+  agentMessageSchema,
+  agentResponseSchema,
+} from "../schemas/agent";
 const router = express.Router();
 router.use(requireAuth);
 
@@ -235,7 +238,16 @@ router.post("/message", requireFields(["text", "sessionId"]), async (
   req: Request<{}, {}, AgentMessageBody>, res: Response, next: NextFunction
 ) => {
   const ownerId: string = res.locals.auth.userId;
-  const { text, sessionId, desktop } = req.body;
+  const parsed = agentMessageSchema.safeParse(req.body);
+
+if (!parsed.success) {
+  res.status(400).json({
+    error: "Invalid agent request",
+  });
+  return;
+}
+
+const { text, sessionId, desktop } = parsed.data;
   if (typeof text !== "string" || !text.trim() || text.length > 2000 || !validSessionId(sessionId)) {
     res.status(400).json({ error: "Invalid text or sessionId" }); return;
   }
@@ -261,7 +273,28 @@ router.post("/message", requireFields(["text", "sessionId"]), async (
       } else { res.status(502).json({ code: "agent_error", message: detail }); }
       return;
     }
-    const agentData = (await agentRes.json()) as AgentServerResponse;
+    
+const parsedResponse =
+  agentResponseSchema.safeParse(
+    await agentRes.json().catch(() => null)
+  );
+
+if (!parsedResponse.success) {
+  task.status = "failed";
+  task.error = "Invalid AI response";
+  task.finishedAt = new Date();
+
+  await task.save();
+
+  res.status(502).json({
+    error: "Invalid AI response",
+  });
+
+  return;
+}
+
+const agentData = parsedResponse.data;
+
     const toolCalls = agentData.toolCalls || [];
     if (agentData.messageType !== "task" || toolCalls.length === 0) {
       task.status = "completed"; task.result = agentData.reply.text; task.finishedAt = new Date();
